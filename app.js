@@ -1,6 +1,6 @@
 import {
   CFG, SPEEDS, MODES, CHUNK, Receiver,
-  buildPacket, renderPacket, packetDuration, bitRate,
+  buildPacket, renderFrame, frameDuration, framePackets, bitRate,
   encodeImage, imageByteLength, chunkCount, pixelColor,
 } from './modem.js';
 import { encodeProgressive, ProgressiveImage, packetTotal } from './codec.js';
@@ -8,7 +8,7 @@ import { encodeProgressive, ProgressiveImage, packetTotal } from './codec.js';
 const PHOTO = 3; // progressive compressed mode
 
 const $ = (id) => document.getElementById(id);
-const PACKET_GAP = 0.06; // silence between packets (s)
+const PACKET_GAP = 0.06; // silence between frames (s)
 
 // ---------------- routing ----------------
 function route() {
@@ -71,7 +71,7 @@ function pixelsPerByte(mode) { return mode === 0 ? 1 : mode === 1 ? 2 : 8; }
 // =====================================================================
 const tx = {
   source: null, // canvas/img/video frame to send
-  w: 128, h: 96, mode: PHOTO, speed: 3, passes: 1, quality: 50,
+  w: 128, h: 96, mode: PHOTO, speed: 2, passes: 1, quality: 50,
   bytes: null, // raw modes: encoded byte stream
   payloads: null, // CHUNK-sized payloads to transmit, in order
   previewKey: '',
@@ -88,7 +88,7 @@ function readOpts() {
 function prepareImage() {
   readOpts();
   $('qualityWrap').hidden = tx.mode !== PHOTO;
-  const per = packetDuration(tx.speed) + PACKET_GAP;
+  const per = frameDuration(tx.speed) + PACKET_GAP; // seconds per frame
   const rate = `${Math.round(bitRate(tx.speed))} bit/s raw`;
   if (!tx.source) {
     $('estimate').textContent = tx.mode === PHOTO
@@ -128,10 +128,12 @@ function prepareImage() {
   if (!tx.playing) $('txstatus').textContent = 'Ready. Press Transmit (volume up!).';
 }
 
+// n packets per pass; `per` = seconds per frame (a frame carries framePackets packets)
 function estimateText(n, per, rate, firstView) {
   const total = n * tx.passes;
-  return `${n * CHUNK} bytes · ${total} packets · ~${fmtTime(total * per)}` +
-    (firstView ? ` · whole picture visible after ~${fmtTime(firstView * per)}` : '') + ` · ${rate}`;
+  const frames = (k) => Math.ceil(k / framePackets(tx.speed));
+  return `${n * CHUNK} bytes · ${total} packets · ~${fmtTime(frames(total) * per)}` +
+    (firstView ? ` · whole picture visible after ~${fmtTime(frames(firstView) * per)}` : '') + ` · ${rate}`;
 }
 
 // Draw the sender preview. Raw modes: highlight the chunk being sent and dim what's
@@ -323,10 +325,12 @@ async function startTx() {
 function pumpTx() {
   const { ctx } = tx;
   while (tx.playing && tx.qi < tx.queue.length && tx.nextTime < ctx.currentTime + 1.5) {
-    const chunkIdx = tx.queue[tx.qi];
-    const payload = tx.payloads[chunkIdx];
-    const pkt = buildPacket({ session: tx.session, chunkIdx, width: tx.w, height: tx.h, mode: tx.mode, payload });
-    const pcm = renderPacket(pkt, ctx.sampleRate, tx.speed);
+    // one frame: 1 packet (FSK speeds) or up to 8 (Turbo)
+    const chunks = tx.queue.slice(tx.qi, tx.qi + framePackets(tx.speed));
+    const pkts = chunks.map((chunkIdx) => buildPacket({
+      session: tx.session, chunkIdx, width: tx.w, height: tx.h, mode: tx.mode, payload: tx.payloads[chunkIdx],
+    }));
+    const pcm = renderFrame(pkts, ctx.sampleRate, tx.speed);
     const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
     buf.copyToChannel(pcm, 0);
     const src = ctx.createBufferSource();
@@ -334,10 +338,10 @@ function pumpTx() {
     src.connect(tx.out);
     src.start(tx.nextTime);
     const end = tx.nextTime + pcm.length / ctx.sampleRate;
-    tx.schedule.push({ start: tx.nextTime, end, chunkIdx, n: tx.qi });
+    tx.schedule.push({ start: tx.nextTime, end, chunks, n: tx.qi });
     tx.sources.push(src);
     tx.nextTime = end + PACKET_GAP;
-    tx.qi++;
+    tx.qi += chunks.length;
   }
 }
 
@@ -348,14 +352,18 @@ function txFrame() {
   const cur = tx.schedule.find((s) => t >= s.start && t < s.end + PACKET_GAP);
   const total = tx.queue.length;
   if (cur) {
-    const frac = (cur.n + Math.min(1, (t - cur.start) / (cur.end - cur.start))) / total;
-    $('txbar').style.width = (frac * 100).toFixed(1) + '%';
-    const pass = Math.floor(cur.n / tx.nChunks) + 1;
-    const left = tx.schedule.length ? (total - cur.n) * (cur.end - cur.start + PACKET_GAP) : 0;
+    const within = Math.min(1, (t - cur.start) / (cur.end - cur.start));
+    const k = Math.min(cur.chunks.length - 1, Math.floor(within * cur.chunks.length));
+    const chunkIdx = cur.chunks[k];
+    const n = cur.n + k;
+    $('txbar').style.width = (((cur.n + within * cur.chunks.length) / total) * 100).toFixed(1) + '%';
+    const pass = Math.floor(n / tx.nChunks) + 1;
+    const framesLeft = Math.ceil((total - cur.n) / framePackets(tx.speed)) - within;
+    const left = framesLeft * (cur.end - cur.start + PACKET_GAP);
     $('txstatus').textContent =
-      `Sending packet ${cur.chunkIdx + 1}/${tx.nChunks}` + (tx.passes > 1 ? ` (pass ${pass}/${tx.passes})` : '') +
-      ` · ~${fmtTime(left)} left`;
-    drawTxPreview(cur.chunkIdx, pass === 1);
+      `Sending packet ${chunkIdx + 1}/${tx.nChunks}` + (tx.passes > 1 ? ` (pass ${pass}/${tx.passes})` : '') +
+      ` · ~${fmtTime(Math.max(0, left))} left`;
+    drawTxPreview(chunkIdx, pass === 1);
   }
   const last = tx.schedule[tx.schedule.length - 1];
   if (tx.qi >= total && last && t > last.end) {
@@ -484,6 +492,7 @@ function stopListening() {
 const rxHandlers = {
   onLock(speedId) {
     rx.locked = true;
+    rx.speedId = speedId;
     $('sspeed').textContent = SPEEDS[speedId].name;
   },
   onHeader(h) {
@@ -502,7 +511,7 @@ const rxHandlers = {
     if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 1;
     rx.dirty = true;
     renderChunkMap();
-    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${img.nChunks || '?'}…`;
+    if (!img.complete) $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${img.nChunks || '?'}…`;
   },
   onBytes(h, from, bytes) {
     const img = rx.img;
@@ -516,6 +525,7 @@ const rxHandlers = {
   },
   onPacket(h, payload, ok, nFixed) {
     rx.locked = false;
+    updateAdvice(ok);
     rx.liveHdr = null;
     let img = rx.img;
     if (!sameImage(img, h)) {
@@ -533,8 +543,9 @@ const rxHandlers = {
     img.head = -1;
     if (ok && img.mode === PHOTO && img.chunks[h.chunkIdx] !== 3 && !img.prog.apply(payload)) ok = false;
     if (ok) {
-      rx.ok++;
-      if (img.chunks[h.chunkIdx] !== 3) {
+      const repeat = img.chunks[h.chunkIdx] === 3;
+      if (!repeat) rx.ok++;
+      if (!repeat) {
         if (img.mode !== PHOTO) {
           for (let j = 0; j < CHUNK; j++) {
             const i = h.chunkIdx * CHUNK + j;
@@ -544,7 +555,7 @@ const rxHandlers = {
         img.chunks[h.chunkIdx] = 3;
         img.okChunks++;
       }
-      log(`packet ${h.chunkIdx + 1} ✓` + (nFixed ? ` (repaired ${nFixed} bytes)` : ''), 'ok');
+      log(`packet ${h.chunkIdx + 1} ✓` + (repeat ? ' (repeat)' : '') + (nFixed ? ` (repaired ${nFixed} bytes)` : ''), 'ok');
     } else {
       rx.bad++;
       if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 2;
@@ -565,11 +576,47 @@ const rxHandlers = {
   },
   onDrop() {
     rx.locked = false;
+    rx.pktConf = 0; rx.pktSyms = 0;
   },
   onSymbol(conf) {
     rx.conf = rx.conf * 0.8 + conf * 0.2;
+    rx.pktConf = (rx.pktConf || 0) + conf;
+    rx.pktSyms = (rx.pktSyms || 0) + 1;
   },
 };
+
+// Tell the user which speed suits their setup. Thresholds come from simulation:
+// Turbo works when its own clarity is >= ~0.83 (fails below ~0.8), which is the
+// case whenever Fast's clarity is >= ~0.97. Fast itself fails below ~0.88.
+function updateAdvice(ok) {
+  if (!rx.pktSyms) return;
+  const c = rx.pktConf / rx.pktSyms;
+  rx.pktConf = 0; rx.pktSyms = 0;
+  const sid = rx.speedId;
+  const key = sid === 3 ? 'turbo' : 'fsk' + sid;
+  if (rx.adviceKey !== key) { rx.adviceKey = key; rx.q = c; rx.fails = 0; }
+  rx.q = rx.q * 0.6 + c * 0.4;
+  rx.fails = rx.fails * 0.6 + (ok ? 0 : 0.4);
+  const q = rx.q;
+  let msg, cls;
+  if (sid === 3) {
+    if (q >= 0.84 && rx.fails < 0.2) { msg = 'Turbo is working well here.'; cls = 'ok'; }
+    else if (q >= 0.8 && rx.fails < 0.4) { msg = 'Turbo is borderline here. Move closer, or use 2 passes.'; cls = 'warn'; }
+    else { msg = 'Too noisy or weak for Turbo. Switch the sender to Fast.'; cls = 'bad'; }
+  } else if (q >= 0.97 && rx.fails < 0.2) {
+    msg = sid === 2 ? 'Clean signal: Turbo should work here (about 5× faster).' : 'Clean signal: try Fast or Turbo.';
+    cls = 'ok';
+  } else if (sid === 2 && q >= 0.88 && rx.fails < 0.4) {
+    msg = 'Good for Fast. Turbo would be unreliable at this signal level.'; cls = 'ok';
+  } else if (q >= 0.88 && rx.fails < 0.4) {
+    msg = `${SPEEDS[sid].name} is working.`; cls = 'ok';
+  } else {
+    msg = 'Weak signal: move the devices closer, raise the volume, or use Normal/Robust.'; cls = 'bad';
+  }
+  const el = $('advice');
+  el.textContent = `${msg} (clarity ${q.toFixed(2)})`;
+  el.className = 'advice ' + cls;
+}
 
 function sameImage(img, h) {
   return !!img && img.session === h.session && img.w === h.width && img.h === h.height && img.mode === h.mode;

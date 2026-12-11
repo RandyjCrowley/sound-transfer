@@ -2,12 +2,17 @@ import { rsEncode, rsDecode } from './rs.js';
 
 // Acoustic modem: bytes <-> audio.
 //
-// Modulation: 8 (or 16 in Turbo) parallel 16-FSK channels (MFSK). Every symbol
-// plays one tone per channel, each carrying 4 bits -> 4 (or 8) bytes per symbol.
-// Channels are interleaved across the band so tones inside one channel sit
-// 8 (or 16) tone-spacings apart.
+// Robust/Normal/Fast: 8 parallel 16-FSK channels (MFSK). Every symbol plays one
+// tone per channel, each carrying 4 bits -> 4 bytes per symbol. Channels are
+// interleaved across the band so tones inside one channel sit 375 Hz apart.
 // The receiver only asks "which of my 16 tones is loudest?" per channel, so it
 // needs no volume calibration.
+//
+// Turbo: multi-carrier DQPSK (OFDM-style). All 128 frequencies play at once, each
+// carrying 2 bits as a phase change relative to the previous symbol -> 32 bytes
+// per symbol, in the same 1-7 kHz band. Differential phase cancels the room's
+// own phase response, so no channel estimation is needed. 8 packets share one
+// chirp and one phase-reference symbol (a "frame").
 //
 // Tones are spaced exactly 1/window apart and the receiver uses a rectangular
 // window, so all tones are orthogonal (like OFDM): no leakage between them.
@@ -16,14 +21,15 @@ import { rsEncode, rsDecode } from './rs.js';
 // Every packet carries 22 Reed-Solomon parity bytes, so up to 11 wrong bytes per
 // packet are repaired.
 //
-// Framing: every packet starts with a chirp. The receiver finds it with an FFT
+// Framing: every frame starts with a chirp. The receiver finds it with an FFT
 // cross-correlation, which gives sample-accurate timing for the symbols after it.
 // Each speed uses a different chirp shape, so the receiver detects speed too.
 
 export const CFG = {
   tonesPerChannel: 16,
   baseFreq: 1000,
-  spacing: 46.875, // Hz between adjacent tones (1000..6953 Hz, Turbo up to 12953 Hz)
+  spacing: 46.875, // Hz between adjacent tones (128 tones: 1000..6953 Hz)
+  carriers: 128,
   chirpDur: 0.08,
   chirpF0: 1000,
   chirpF1: 6000,
@@ -31,30 +37,38 @@ export const CFG = {
   tailDur: 0.04,
   chirpAmp: 0.8,
   dataPeak: 0.85, // data section is normalized to this peak
+  ofdmRms: 0.36, // Turbo is driven louder and soft-limited (its peaks are rare)
   threshold: 0.2, // normalized correlation needed to lock onto a chirp
 };
 
 // pre = guard before the analysis window (echo + ramp), win = analysis window
 // (a whole number of 1/spacing periods), post = ramp-out after it.
-// channels = tones played at once (each carries 4 bits).
+// channels = FSK tones played at once (each carries 4 bits).
+// ofdm = DQPSK on all carriers; frame = packets per chirp.
 export const SPEEDS = [
   { id: 0, name: 'Robust', pre: 0.02, win: 4 / CFG.spacing, post: 0.005, channels: 8 },
   { id: 1, name: 'Normal', pre: 0.012, win: 2 / CFG.spacing, post: 0.004, channels: 8 },
   { id: 2, name: 'Fast', pre: 0.008, win: 1 / CFG.spacing, post: 0.003, channels: 8 },
-  { id: 3, name: 'Turbo', pre: 0.008, win: 1 / CFG.spacing, post: 0.003, channels: 16 },
+  { id: 3, name: 'Turbo', pre: 0.01, win: 2 / CFG.spacing, post: 0.003, ofdm: true, frame: 8 },
 ];
 
 // Packet: 8-byte header + 96-byte payload + CRC16 + 22 RS parity = 128 bytes
-// = 32 symbols (16 in Turbo).
+// = 32 FSK symbols, or 4 Turbo symbols.
 export const MAGIC = 0xa5;
 export const HDR = 8;
 export const CHUNK = 96;
 export const PARITY = 22;
 export const DATA_LEN = HDR + CHUNK + 2;
 export const PKT_LEN = DATA_LEN + PARITY;
-export const bytesPerSym = (speedId) => SPEEDS[speedId].channels / 2;
+export const bytesPerSym = (speedId) =>
+  SPEEDS[speedId].ofdm ? (CFG.carriers * 2) / 8 : SPEEDS[speedId].channels / 2;
 export const pktSyms = (speedId) => PKT_LEN / bytesPerSym(speedId);
-export const bitRate = (speedId) => (SPEEDS[speedId].channels * 4) / symDur(speedId);
+export const bitRate = (speedId) => (bytesPerSym(speedId) * 8) / symDur(speedId);
+// packets carried behind one chirp
+export const framePackets = (speedId) => SPEEDS[speedId].frame || 1;
+// symbol slots in a frame (Turbo adds one phase-reference symbol)
+export const frameSlots = (speedId) => (SPEEDS[speedId].ofdm ? 1 : 0) + framePackets(speedId) * pktSyms(speedId);
+export const carrierFreq = (s) => CFG.baseFreq + s * CFG.spacing;
 
 export const MODES = [
   { id: 0, name: 'Color (RGB332, 256 colors)', bitsPerPixel: 8 },
@@ -77,8 +91,8 @@ export function symOffset(speedId, k) {
   return CFG.chirpDur + CFG.gapDur + k * symDur(speedId);
 }
 
-export function packetDuration(speedId) {
-  return symOffset(speedId, pktSyms(speedId)) + CFG.tailDur;
+export function frameDuration(speedId) {
+  return symOffset(speedId, frameSlots(speedId)) + CFG.tailDur;
 }
 
 // ---------- checksums ----------
@@ -177,6 +191,94 @@ export function bytesToSymbols(bytes, bps) {
   return syms;
 }
 
+// Render one frame: 1 packet for FSK speeds, framePackets(speedId) for Turbo
+// (missing packets are filled by repeating the given ones).
+export function renderFrame(packets, sr, speedId) {
+  if (!SPEEDS[speedId].ofdm) return renderPacket(packets[0], sr, speedId);
+  const n = framePackets(speedId);
+  const all = new Uint8Array(n * PKT_LEN);
+  for (let p = 0; p < n; p++) all.set(packets[p % packets.length], p * PKT_LEN);
+  return renderOfdm(all, sr, speedId);
+}
+
+// Gray-coded DQPSK: dibit -> phase step in quarter turns, and back
+const DIBIT_TO_Q = [0, 1, 3, 2];
+const Q_TO_DIBIT = [0, 1, 3, 2];
+const refPhase = (s) => (Math.PI * s * s) / CFG.carriers; // low crest factor
+// carrier for dibit j (0 = most significant) of byte b in a symbol. A byte's 4
+// dibits sit 32 carriers (1.5 kHz) apart, and neighbouring carriers belong to
+// different bytes, so a narrow frequency notch damages several bytes by a little,
+// which Reed-Solomon then repairs.
+const BYTES_PER_OFDM = (CFG.carriers * 2) / 8;
+const carrierOf = (b, j) => b + BYTES_PER_OFDM * j;
+
+function renderOfdm(bytes, sr, speedId) {
+  const C = CFG.carriers;
+  const nData = bytes.length / BYTES_PER_OFDM;
+  const slots = nData + 1;
+  const total = Math.round((symOffset(speedId, slots) + CFG.tailDur) * sr);
+  const out = new Float32Array(total);
+  const chirp = makeChirp(sr, speedId);
+  for (let i = 0; i < chirp.length; i++) out[i] = chirp[i] * CFG.chirpAmp;
+
+  const phase = new Float64Array(C);
+  for (let s = 0; s < C; s++) phase[s] = refPhase(s);
+  const Tsym = symDur(speedId);
+  const ramp = 0.002;
+  for (let k = 0; k < slots; k++) {
+    if (k > 0) {
+      const base = (k - 1) * BYTES_PER_OFDM;
+      for (let b = 0; b < BYTES_PER_OFDM; b++)
+        for (let j = 0; j < 4; j++) {
+          const dibit = (bytes[base + b] >> (6 - 2 * j)) & 3;
+          phase[carrierOf(b, j)] += (DIBIT_TO_Q[dibit] * Math.PI) / 2;
+        }
+    }
+    // Time is measured from the exact (unrounded) symbol start, so the phase the
+    // receiver measures doesn't depend on sample rounding.
+    const T0 = symOffset(speedId, k);
+    const i0 = Math.ceil(T0 * sr);
+    const i1 = Math.min(total, Math.ceil((T0 + Tsym) * sr));
+    for (let s = 0; s < C; s++) {
+      const w = 2 * Math.PI * carrierFreq(s);
+      // rotate a phasor sample by sample (cheaper than calling cos per sample)
+      const d = w / sr;
+      const cd = Math.cos(d), sd = Math.sin(d);
+      const a0 = w * (i0 / sr - T0) + phase[s];
+      let c = Math.cos(a0), si = Math.sin(a0);
+      for (let i = i0; i < i1; i++) {
+        const t = i / sr - T0;
+        let env = 1;
+        if (t < ramp) env = 0.5 - 0.5 * Math.cos((Math.PI * t) / ramp);
+        else if (t > Tsym - ramp) env = 0.5 - 0.5 * Math.cos((Math.PI * Math.max(0, Tsym - t)) / ramp);
+        out[i] += env * c;
+        const nc = c * cd - si * sd;
+        si = si * cd + c * sd;
+        c = nc;
+      }
+    }
+  }
+  softLimit(out, chirp.length, CFG.ofdmRms);
+  return out;
+}
+
+// Many-carrier signals have rare tall peaks. Scaling to the peak would make the
+// whole signal quiet, so instead set the RMS level and round off the peaks.
+function softLimit(out, from, rms) {
+  let e = 0;
+  for (let i = from; i < out.length; i++) e += out[i] * out[i];
+  const g = rms / Math.sqrt(e / (out.length - from) || 1);
+  const P = CFG.dataPeak;
+  for (let i = from; i < out.length; i++) out[i] = P * Math.tanh((out[i] * g) / P);
+}
+
+function normalizeData(out, from) {
+  let peak = 0;
+  for (let i = from; i < out.length; i++) peak = Math.max(peak, Math.abs(out[i]));
+  const g = peak > 0 ? CFG.dataPeak / peak : 1;
+  for (let i = from; i < out.length; i++) out[i] *= g;
+}
+
 export function renderPacket(bytes, sr, speedId) {
   const sp = SPEEDS[speedId];
   const nCh = sp.channels;
@@ -204,10 +306,7 @@ export function renderPacket(bytes, sr, speedId) {
     }
   });
   // normalize the data section so every speed plays equally loud
-  let peak = 0;
-  for (let i = chirp.length; i < out.length; i++) peak = Math.max(peak, Math.abs(out[i]));
-  const g = peak > 0 ? CFG.dataPeak / peak : 1;
-  for (let i = chirp.length; i < out.length; i++) out[i] *= g;
+  normalizeData(out, chirp.length);
   return out;
 }
 
@@ -309,14 +408,28 @@ export class Receiver {
       return { tr, ti, energy: e };
     });
 
-    // Goertzel coefficients per speed, laid out [ch * 16 + v]
+    // Goertzel coefficients per FSK speed, laid out [ch * 16 + v]
     this.coeffs = SPEEDS.map((s) => {
+      if (s.ofdm) return null;
       const c = [];
       for (let ch = 0; ch < s.channels; ch++)
         for (let v = 0; v < CFG.tonesPerChannel; v++)
           c.push(2 * Math.cos((2 * Math.PI * toneFreq(ch, v, s.channels)) / sr));
       return Float64Array.from(c);
     });
+
+    // Turbo: DFT tables over the analysis window for every carrier
+    const ofdm = SPEEDS.find((s) => s.ofdm);
+    const W = (this.ofdmN = Math.round(ofdm.win * sr));
+    this.ofdmCos = new Float32Array(CFG.carriers * W);
+    this.ofdmSin = new Float32Array(CFG.carriers * W);
+    for (let c = 0; c < CFG.carriers; c++) {
+      const w = (2 * Math.PI * carrierFreq(c)) / sr;
+      for (let n = 0; n < W; n++) {
+        this.ofdmCos[c * W + n] = Math.cos(w * n);
+        this.ofdmSin[c * W + n] = Math.sin(w * n);
+      }
+    }
 
     this.state = 'search';
     this.searchPos = 0;
@@ -404,9 +517,11 @@ export class Receiver {
       this.searchPos += H - 256;
       return true;
     }
-    this.packetStart = this.searchPos + bestK;
+    this.packetStart = this.searchPos + bestK; // start of the frame's chirp
     this.speedId = bestS;
-    this.symIdx = 0;
+    this.slot = 0; // symbol slot within the frame
+    this.pkt = 0; // packet within the frame
+    this.prevZ = null;
     this.bytes = new Uint8Array(PKT_LEN);
     this.hdr = null;
     this.state = 'decode';
@@ -459,54 +574,161 @@ export class Receiver {
     return { vals, conf: conf / nCh };
   }
 
-  decode() {
-    const [, need] = this.symbolRange(this.symIdx);
-    if (this.end < need) return false;
-    const { vals, conf } = this.decodeSymbol(this.symIdx);
-    this.h.onSymbol?.(conf);
-    const bps = bytesPerSym(this.speedId);
-    const i = this.symIdx * bps;
-    for (let j = 0; j < bps; j++) this.bytes[i + j] = (vals[2 * j] << 4) | vals[2 * j + 1];
-    this.symIdx++;
-    this.confSum = (this.symIdx === 1 ? 0 : this.confSum) + conf;
-    const got = this.symIdx * bps;
+  // Turbo: complex amplitude of every carrier over the analysis window of slot k,
+  // with the phase referenced to the exact (unrounded) window start time.
+  ofdmSpectrum(k) {
+    const sp = SPEEDS[this.speedId];
+    const tStart = (symOffset(this.speedId, k) + sp.pre) * this.sr; // in samples, fractional
+    const a = this.packetStart + Math.round(tStart);
+    const eps = a - this.packetStart - tStart; // rounding error, |eps| <= 0.5 sample
+    const N = this.ofdmN, C = CFG.carriers;
+    const off = a - this.base;
+    const x = this.samples;
+    const re = new Float64Array(C), im = new Float64Array(C);
+    for (let c = 0; c < C; c++) {
+      let sr_ = 0, si = 0;
+      const o = c * N;
+      for (let n = 0; n < N; n++) {
+        const v = x[off + n];
+        sr_ += v * this.ofdmCos[o + n];
+        si -= v * this.ofdmSin[o + n];
+      }
+      // undo the rounding: rotate by -2*pi*f*eps/sr
+      const th = (-2 * Math.PI * carrierFreq(c) * eps) / this.sr;
+      const ct = Math.cos(th), st = Math.sin(th);
+      re[c] = sr_ * ct - si * st;
+      im[c] = sr_ * st + si * ct;
+    }
+    return { re, im };
+  }
 
-    if (got === HDR) {
+  // Differential decision between two spectra -> 32 bytes. A straight line
+  // (common phase + slope from clock drift / timing) is fitted to the residual
+  // phase errors and removed before the final decision.
+  ofdmDecide(Z, P) {
+    const C = CFG.carriers;
+    const th = new Float64Array(C), wt = new Float64Array(C);
+    for (let c = 0; c < C; c++) {
+      const dr = Z.re[c] * P.re[c] + Z.im[c] * P.im[c];
+      const di = Z.im[c] * P.re[c] - Z.re[c] * P.im[c];
+      th[c] = Math.atan2(di, dr);
+      wt[c] = Math.hypot(dr, di);
+    }
+    const Q = Math.PI / 2;
+    const resid = (t) => t - Q * Math.round(t / Q); // in [-pi/4, pi/4]
+    let a = 0, b = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      // weighted least squares fit of resid(th - (a + b c)) to a line in c
+      let S = 0, Sx = 0, Sy = 0, Sxx = 0, Sxy = 0;
+      for (let c = 0; c < C; c++) {
+        const y = resid(th[c] - a - b * c) + a + b * c;
+        const w = wt[c];
+        S += w; Sx += w * c; Sy += w * y; Sxx += w * c * c; Sxy += w * c * y;
+      }
+      const den = S * Sxx - Sx * Sx;
+      if (S <= 0 || Math.abs(den) < 1e-12) break;
+      b = (S * Sxy - Sx * Sy) / den;
+      a = (Sy - b * Sx) / S;
+    }
+    const out = new Uint8Array(BYTES_PER_OFDM);
+    let conf = 0;
+    for (let byte = 0; byte < BYTES_PER_OFDM; byte++) {
+      let v = 0;
+      for (let j = 0; j < 4; j++) {
+        const c = carrierOf(byte, j);
+        const t = th[c] - a - b * c;
+        const q = ((Math.round(t / Q) % 4) + 4) % 4;
+        v = (v << 2) | Q_TO_DIBIT[q];
+        conf += Math.max(0, 1 - Math.abs(resid(t)) / (Math.PI / 4));
+      }
+      out[byte] = v;
+    }
+    return { bytes: out, conf: conf / C };
+  }
+
+  decode() {
+    const sid = this.speedId;
+    const ofdm = !!SPEEDS[sid].ofdm;
+    const [, need] = this.symbolRange(this.slot);
+    if (this.end < need) return false;
+
+    let symBytes, conf;
+    if (ofdm) {
+      const Z = this.ofdmSpectrum(this.slot);
+      if (this.slot === 0) { // phase reference symbol
+        this.prevZ = Z;
+        this.slot++;
+        return true;
+      }
+      ({ bytes: symBytes, conf } = this.ofdmDecide(Z, this.prevZ));
+      this.prevZ = Z;
+    } else {
+      const r = this.decodeSymbol(this.slot);
+      conf = r.conf;
+      symBytes = new Uint8Array(r.vals.length / 2);
+      for (let j = 0; j < symBytes.length; j++) symBytes[j] = (r.vals[2 * j] << 4) | r.vals[2 * j + 1];
+    }
+    this.h.onSymbol?.(conf);
+
+    const bps = symBytes.length;
+    const spp = pktSyms(sid);
+    const d = this.slot - (ofdm ? 1 : 0); // data symbol index within the frame
+    const symInPkt = d % spp;
+    if (symInPkt === 0) {
+      this.bytes = new Uint8Array(PKT_LEN);
+      this.hdr = null;
+      this.confSum = 0;
+    }
+    const i = symInPkt * bps;
+    this.bytes.set(symBytes, i);
+    this.confSum += conf;
+    this.slot++;
+    const got = i + bps;
+
+    if (i < HDR && got >= HDR) {
       this.hdr = parseHeader(this.bytes);
       if (this.hdr) {
         this.h.onHeader?.(this.hdr);
-      } else if (this.confSum / this.symIdx < 0.5) {
-        // header garbled and tones unclear: probably a false lock on noise
+      } else if (this.pkt === 0 && this.confSum / (symInPkt + 1) < 0.5) {
+        // header garbled and signal unclear: probably a false lock on noise
         this.h.onDrop?.('no signal');
         this.state = 'search';
         this.searchPos = this.packetStart + (this.chirpLen >> 1);
         return true;
       }
       // otherwise keep going: Reed-Solomon may still repair the header
-    } else if (got > HDR && this.hdr) {
+    }
+    if (this.hdr) {
       const from = Math.max(i, HDR);
       const to = Math.min(got, HDR + CHUNK);
       if (from < to) this.h.onBytes?.(this.hdr, from - HDR, this.bytes.subarray(from, to));
     }
 
-    if (this.symIdx === pktSyms(this.speedId)) {
-      this.state = 'search';
-      this.searchPos = this.packetStart + Math.round(symOffset(this.speedId, this.symIdx) * this.sr);
-      const fixed = rsDecode(this.bytes, PARITY);
-      const data = fixed || this.bytes;
-      const hdr = (fixed && parseHeader(fixed)) || this.hdr;
-      if (!hdr) {
-        this.h.onDrop?.('bad header');
-        return true;
+    if (symInPkt === spp - 1) {
+      this.finishPacket();
+      this.pkt++;
+      if (this.pkt === framePackets(sid)) {
+        this.state = 'search';
+        this.searchPos = this.packetStart + Math.round(symOffset(sid, this.slot) * this.sr);
       }
-      const c = crc16(data, 0, HDR + CHUNK);
-      const ok = !!fixed && !!parseHeader(fixed) && c === ((data[HDR + CHUNK] << 8) | data[HDR + CHUNK + 1]);
-      if (ok && !this.hdr) this.h.onHeader?.(hdr);
-      let nFixed = 0;
-      if (fixed) for (let j = 0; j < PKT_LEN; j++) nFixed += fixed[j] !== this.bytes[j];
-      this.h.onPacket?.(hdr, data.slice(HDR, HDR + CHUNK), ok, nFixed);
     }
     return true;
+  }
+
+  finishPacket() {
+    const fixed = rsDecode(this.bytes, PARITY);
+    const data = fixed || this.bytes;
+    const hdr = (fixed && parseHeader(fixed)) || this.hdr;
+    if (!hdr) {
+      this.h.onDrop?.('bad header');
+      return;
+    }
+    const c = crc16(data, 0, HDR + CHUNK);
+    const ok = !!fixed && !!parseHeader(fixed) && c === ((data[HDR + CHUNK] << 8) | data[HDR + CHUNK + 1]);
+    if (ok && !this.hdr) this.h.onHeader?.(hdr);
+    let nFixed = 0;
+    if (fixed) for (let j = 0; j < PKT_LEN; j++) nFixed += fixed[j] !== this.bytes[j];
+    this.h.onPacket?.(hdr, data.slice(HDR, HDR + CHUNK), ok, nFixed);
   }
 }
 

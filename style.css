@@ -104,3 +104,7 @@ button.ghost:hover:not(:disabled) { border-color: var(--muted); }
 .log .ok { color: var(--accent); }
 .log .bad { color: var(--bad); }
 [hidden] { display: none !important; }
+.advice { margin: 14px 0 0; padding: 8px 12px; border-radius: 8px; background: #0f141a; color: var(--muted); font-size: 14px; }
+.advice.ok { color: var(--accent); }
+.advice.warn { color: var(--warn); }
+.advice.bad { color: var(--bad); }

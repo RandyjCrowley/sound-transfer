@@ -88,8 +88,8 @@
             <select id="speed">
               <option value="0">Robust</option>
               <option value="1">Normal</option>
-              <option value="2">Fast</option>
-              <option value="3" selected>Turbo</option>
+              <option value="2" selected>Fast</option>
+              <option value="3">Turbo</option>
             </select>
           </label>
           <label id="qualityWrap">Quality
@@ -147,6 +147,7 @@
           <div><span>Lock</span><div class="meter"><div id="mlock"></div></div></div>
           <div><span>Clarity</span><div class="meter"><div id="mconf"></div></div></div>
         </div>
+        <p class="advice" id="advice">Speed advice appears here once packets arrive.</p>
         <dl class="stats">
           <div><dt>Packets OK</dt><dd id="sok">0</dd></div>
           <div><dt>Corrupted</dt><dd id="sbad">0</dd></div>
@@ -160,7 +161,7 @@
 </main>
 
 <footer>
-  up to 16 × 16-FSK tones (1–13 kHz) · progressive DCT photos · Reed–Solomon repaired ·
+  8 × 16-FSK or 128-carrier DQPSK (1–7 kHz) · progressive DCT photos · Reed–Solomon repaired ·
   <a href="https://github.com/RandyjCrowley/sound-transfer">source</a>
 </footer>
 
