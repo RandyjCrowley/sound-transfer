@@ -103,3 +103,4 @@ button.ghost:hover:not(:disabled) { border-color: var(--muted); }
 .log { list-style: none; padding: 0; margin: 14px 0 0; max-height: 160px; overflow: auto; font: 12px/1.6 ui-monospace, Menlo, monospace; color: var(--muted); }
 .log .ok { color: var(--accent); }
 .log .bad { color: var(--bad); }
+[hidden] { display: none !important; }

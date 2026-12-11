@@ -66,24 +66,37 @@
             <select id="size">
               <option value="32x24">32 × 24</option>
               <option value="48x36">48 × 36</option>
-              <option value="64x48" selected>64 × 48</option>
+              <option value="64x48">64 × 48</option>
               <option value="80x60">80 × 60</option>
               <option value="96x72">96 × 72</option>
-              <option value="128x96">128 × 96</option>
+              <option value="128x96" selected>128 × 96</option>
+              <option value="160x120">160 × 120</option>
+              <option value="192x144">192 × 144</option>
+              <option value="240x180">240 × 180</option>
             </select>
           </label>
           <label>Colors
             <select id="mode">
-              <option value="0">Color (256)</option>
-              <option value="1" selected>Grayscale (16)</option>
-              <option value="2">Black &amp; white</option>
+              <option value="3" selected>Photo (compressed)</option>
+              <option value="0">Raw color (256)</option>
+              <option value="1">Raw grayscale (16)</option>
+              <option value="2">Raw black &amp; white</option>
             </select>
           </label>
           <label>Speed
             <select id="speed">
               <option value="0">Robust</option>
               <option value="1">Normal</option>
-              <option value="2" selected>Fast</option>
+              <option value="2">Fast</option>
+              <option value="3" selected>Turbo</option>
+            </select>
+          </label>
+          <label id="qualityWrap">Quality
+            <select id="quality">
+              <option value="25">Low</option>
+              <option value="50" selected>Medium</option>
+              <option value="75">High</option>
+              <option value="90">Max</option>
             </select>
           </label>
           <label>Passes
@@ -146,7 +159,7 @@
 </main>
 
 <footer>
-  8 × 16-FSK tones (1–7 kHz) · chirp-synced packets · Reed–Solomon repaired ·
+  up to 16 × 16-FSK tones (1–13 kHz) · progressive DCT photos · Reed–Solomon repaired ·
   <a href="https://github.com/RandyjCrowley/sound-transfer">source</a>
 </footer>
 

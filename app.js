@@ -1,8 +1,11 @@
 import {
   CFG, SPEEDS, MODES, CHUNK, Receiver,
-  buildPacket, renderPacket, packetDuration, symDur,
+  buildPacket, renderPacket, packetDuration, bitRate,
   encodeImage, imageByteLength, chunkCount, pixelColor,
 } from './modem.js';
+import { encodeProgressive, ProgressiveImage, packetTotal } from './codec.js';
+
+const PHOTO = 3; // progressive compressed mode
 
 const $ = (id) => document.getElementById(id);
 const PACKET_GAP = 0.06; // silence between packets (s)
@@ -23,7 +26,7 @@ class Waterfall {
     this.g = canvas.getContext('2d');
     this.a = analyser;
     this.data = new Uint8Array(analyser.frequencyBinCount);
-    this.maxBin = Math.min(this.data.length, Math.ceil((6500 / (sr / 2)) * this.data.length));
+    this.maxBin = Math.min(this.data.length, Math.ceil((13500 / (sr / 2)) * this.data.length));
     this.g.fillStyle = '#000';
     this.g.fillRect(0, 0, canvas.width, canvas.height);
   }
@@ -68,25 +71,31 @@ function pixelsPerByte(mode) { return mode === 0 ? 1 : mode === 1 ? 2 : 8; }
 // =====================================================================
 const tx = {
   source: null, // canvas/img/video frame to send
-  w: 64, h: 48, mode: 1, speed: 1, passes: 1,
-  bytes: null,
+  w: 128, h: 96, mode: PHOTO, speed: 3, passes: 1, quality: 50,
+  bytes: null, // raw modes: encoded byte stream
+  payloads: null, // CHUNK-sized payloads to transmit, in order
+  previewKey: '',
   small: document.createElement('canvas'),
   ctx: null, playing: false, schedule: [], sources: [], timer: 0,
 };
 
 function readOpts() {
   const [w, h] = $('size').value.split('x').map(Number);
-  Object.assign(tx, { w, h, mode: +$('mode').value, speed: +$('speed').value, passes: +$('passes').value });
+  Object.assign(tx, { w, h, mode: +$('mode').value, speed: +$('speed').value, passes: +$('passes').value,
+    quality: +$('quality').value });
 }
 
 function prepareImage() {
   readOpts();
-  const n = chunkCount(tx.w, tx.h, tx.mode) * tx.passes;
-  const secs = n * (packetDuration(tx.speed) + PACKET_GAP);
-  const bps = Math.round((CFG.numChannels * 4) / symDur(tx.speed));
-  $('estimate').textContent =
-    `${imageByteLength(tx.w, tx.h, tx.mode)} bytes · ${n} packets · ~${fmtTime(secs)} at ${bps} bit/s raw`;
-  if (!tx.source) return;
+  $('qualityWrap').hidden = tx.mode !== PHOTO;
+  const per = packetDuration(tx.speed) + PACKET_GAP;
+  const rate = `${Math.round(bitRate(tx.speed))} bit/s raw`;
+  if (!tx.source) {
+    $('estimate').textContent = tx.mode === PHOTO
+      ? `Pick an image to see the estimate · ${rate}`
+      : estimateText(chunkCount(tx.w, tx.h, tx.mode), per, rate, 0);
+    return;
+  }
   const s = tx.small;
   s.width = tx.w; s.height = tx.h;
   const g = s.getContext('2d', { willReadFrequently: true });
@@ -95,28 +104,62 @@ function prepareImage() {
   // cover-crop to 4:3
   const scale = Math.max(tx.w / sw, tx.h / sh);
   const dw = sw * scale, dh = sh * scale;
+  g.clearRect(0, 0, tx.w, tx.h);
   g.drawImage(tx.source, (tx.w - dw) / 2, (tx.h - dh) / 2, dw, dh);
   const rgba = g.getImageData(0, 0, tx.w, tx.h).data;
-  tx.bytes = encodeImage(rgba, tx.w, tx.h, tx.mode);
+  let firstView = 0;
+  if (tx.mode === PHOTO) {
+    tx.bytes = null;
+    tx.payloads = encodeProgressive(rgba, tx.w, tx.h, tx.quality).packets;
+    firstView = tx.payloads.filter((p) => p[2] === 0).length;
+  } else {
+    tx.bytes = encodeImage(rgba, tx.w, tx.h, tx.mode);
+    tx.payloads = [];
+    for (let i = 0; i < chunkCount(tx.w, tx.h, tx.mode); i++) {
+      const p = new Uint8Array(CHUNK);
+      p.set(tx.bytes.subarray(i * CHUNK, (i + 1) * CHUNK));
+      tx.payloads.push(p);
+    }
+  }
+  $('estimate').textContent = estimateText(tx.payloads.length, per, rate, firstView);
+  tx.previewKey = '';
   drawTxPreview(-1);
   $('transmit').disabled = tx.playing;
   if (!tx.playing) $('txstatus').textContent = 'Ready. Press Transmit (volume up!).';
 }
 
-// Draw the quantized preview; highlight the chunk being sent, dim what's not sent yet.
-function drawTxPreview(curChunk, sentUpTo = -1) {
-  const { w, h, mode, bytes } = tx;
+function estimateText(n, per, rate, firstView) {
+  const total = n * tx.passes;
+  return `${n * CHUNK} bytes · ${total} packets · ~${fmtTime(total * per)}` +
+    (firstView ? ` · whole picture visible after ~${fmtTime(firstView * per)}` : '') + ` · ${rate}`;
+}
+
+// Draw the sender preview. Raw modes: highlight the chunk being sent and dim what's
+// not sent yet. Photo mode: show exactly what the receiver has after this packet.
+function drawTxPreview(curChunk, firstPass = false) {
+  const key = `${curChunk}:${firstPass}`;
+  if (key === tx.previewKey) return;
+  tx.previewKey = key;
+  const { w, h, mode } = tx;
   const s = tx.small;
   const g = s.getContext('2d');
   const img = g.createImageData(w, h);
-  paintPixels(img, bytes, w, h, mode);
+  if (mode === PHOTO) {
+    const prog = new ProgressiveImage(w, h);
+    const upto = curChunk >= 0 && firstPass ? curChunk + 1 : tx.payloads.length;
+    for (let i = 0; i < upto; i++) prog.apply(tx.payloads[i]);
+    prog.render(img);
+  } else {
+    paintPixels(img, tx.bytes, w, h, mode);
+  }
   g.putImageData(img, 0, 0);
   const c = $('txcanvas');
   const cg = c.getContext('2d');
   c.height = Math.round((c.width * h) / w);
-  cg.imageSmoothingEnabled = false;
+  cg.clearRect(0, 0, c.width, c.height);
+  cg.imageSmoothingEnabled = mode === PHOTO;
   cg.drawImage(s, 0, 0, c.width, c.height);
-  if (curChunk < 0) return;
+  if (curChunk < 0 || mode === PHOTO) return;
   const ppb = pixelsPerByte(mode);
   const px = c.width / w;
   const shade = (fromPix, toPix, style) => {
@@ -129,7 +172,7 @@ function drawTxPreview(curChunk, sentUpTo = -1) {
     }
   };
   const a = curChunk * CHUNK * ppb, b = (curChunk + 1) * CHUNK * ppb;
-  if (sentUpTo >= 0) shade((sentUpTo + 1) * CHUNK * ppb, w * h, 'rgba(13,17,23,0.7)');
+  if (firstPass) shade(a, w * h, 'rgba(13,17,23,0.7)');
   shade(a, b, 'rgba(88,166,255,0.45)');
 }
 
@@ -152,7 +195,7 @@ function loadFile(f) {
   img.onload = () => setSource(img);
   img.src = URL.createObjectURL(f);
 }
-['size', 'mode', 'speed', 'passes'].forEach((id) => $(id).addEventListener('change', prepareImage));
+['size', 'mode', 'speed', 'passes', 'quality'].forEach((id) => $(id).addEventListener('change', prepareImage));
 
 $('sample').addEventListener('click', () => setSource(sampleImage()));
 
@@ -203,9 +246,9 @@ $('transmit').addEventListener('click', startTx);
 $('stop').addEventListener('click', () => stopTx('Stopped.'));
 
 async function startTx() {
-  if (!tx.bytes) return;
   readOpts();
   prepareImage();
+  if (!tx.payloads) return;
   if (!tx.ctx) {
     tx.ctx = new AudioContext();
     tx.out = tx.ctx.createGain();
@@ -218,7 +261,7 @@ async function startTx() {
   }
   await tx.ctx.resume();
   const session = (Math.random() * 256) | 0;
-  const nChunks = chunkCount(tx.w, tx.h, tx.mode);
+  const nChunks = tx.payloads.length;
   const queue = [];
   for (let p = 0; p < tx.passes; p++) for (let c = 0; c < nChunks; c++) queue.push(c);
   Object.assign(tx, { playing: true, queue, qi: 0, session, nChunks, schedule: [], sources: [],
@@ -234,8 +277,7 @@ function pumpTx() {
   const { ctx } = tx;
   while (tx.playing && tx.qi < tx.queue.length && tx.nextTime < ctx.currentTime + 1.5) {
     const chunkIdx = tx.queue[tx.qi];
-    const payload = new Uint8Array(CHUNK);
-    payload.set(tx.bytes.subarray(chunkIdx * CHUNK, (chunkIdx + 1) * CHUNK));
+    const payload = tx.payloads[chunkIdx];
     const pkt = buildPacket({ session: tx.session, chunkIdx, width: tx.w, height: tx.h, mode: tx.mode, payload });
     const pcm = renderPacket(pkt, ctx.sampleRate, tx.speed);
     const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
@@ -266,8 +308,7 @@ function txFrame() {
     $('txstatus').textContent =
       `Sending packet ${cur.chunkIdx + 1}/${tx.nChunks}` + (tx.passes > 1 ? ` (pass ${pass}/${tx.passes})` : '') +
       ` · ~${fmtTime(left)} left`;
-    const sentUpTo = pass > 1 ? tx.nChunks : cur.chunkIdx - 1;
-    drawTxPreview(cur.chunkIdx, pass > 1 ? -1 : sentUpTo);
+    drawTxPreview(cur.chunkIdx, pass === 1);
   }
   const last = tx.schedule[tx.schedule.length - 1];
   if (tx.qi >= total && last && t > last.end) {
@@ -283,10 +324,10 @@ function stopTx(msg) {
   clearInterval(tx.timer);
   tx.sources.forEach((s) => { try { s.stop(); } catch {} });
   tx.sources = [];
-  $('transmit').disabled = !tx.bytes;
+  $('transmit').disabled = !tx.payloads;
   $('stop').disabled = true;
   $('txstatus').textContent = msg;
-  if (tx.bytes) drawTxPreview(-1);
+  if (tx.payloads) drawTxPreview(-1);
   // keep the waterfall scrolling briefly
   const until = performance.now() + 1500;
   const spin = () => { if (tx.wf) tx.wf.draw(); if (!tx.playing && performance.now() < until) requestAnimationFrame(spin); };
@@ -367,21 +408,22 @@ const rxHandlers = {
     // replaces an existing image; that waits for a fully verified packet.
     if (!rx.img) newImage(h);
     const img = rx.img;
-    if (!sameImage(img, h) || h.chunkIdx >= img.nChunks) {
+    if (!sameImage(img, h) || (img.nChunks && h.chunkIdx >= img.nChunks) || h.chunkIdx >= 4096) {
       rx.liveHdr = null;
       $('rxstatus').textContent = 'Receiving a new transmission…';
       return;
     }
     rx.liveHdr = h;
+    growChunks(img, h.chunkIdx + 1);
     img.cur = h.chunkIdx;
     if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 1;
     rx.dirty = true;
     renderChunkMap();
-    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${img.nChunks}…`;
+    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${img.nChunks || '?'}…`;
   },
   onBytes(h, from, bytes) {
     const img = rx.img;
-    if (h !== rx.liveHdr || !img || img.chunks[h.chunkIdx] === 3) return;
+    if (h !== rx.liveHdr || !img || img.mode === PHOTO || img.chunks[h.chunkIdx] === 3) return;
     for (let j = 0; j < bytes.length; j++) {
       const i = h.chunkIdx * CHUNK + from + j;
       if (i < img.total && img.have[i] !== 2) { img.bytes[i] = bytes[j]; img.have[i] = 1; }
@@ -398,17 +440,26 @@ const rxHandlers = {
       newImage(h);
       img = rx.img;
     }
-    if (h.chunkIdx >= img.nChunks) return;
+    if (img.mode === PHOTO && ok && !img.nChunks) {
+      img.nChunks = packetTotal(payload);
+      growChunks(img, img.nChunks);
+    }
+    if ((img.nChunks && h.chunkIdx >= img.nChunks) || h.chunkIdx >= 4096) return;
+    growChunks(img, h.chunkIdx + 1);
     img.cur = -1;
     img.head = -1;
+    if (ok && img.mode === PHOTO && img.chunks[h.chunkIdx] !== 3 && !img.prog.apply(payload)) ok = false;
     if (ok) {
       rx.ok++;
       if (img.chunks[h.chunkIdx] !== 3) {
-        for (let j = 0; j < CHUNK; j++) {
-          const i = h.chunkIdx * CHUNK + j;
-          if (i < img.total) { img.bytes[i] = payload[j]; img.have[i] = 2; }
+        if (img.mode !== PHOTO) {
+          for (let j = 0; j < CHUNK; j++) {
+            const i = h.chunkIdx * CHUNK + j;
+            if (i < img.total) { img.bytes[i] = payload[j]; img.have[i] = 2; }
+          }
         }
         img.chunks[h.chunkIdx] = 3;
+        img.okChunks++;
       }
       log(`packet ${h.chunkIdx + 1} ✓` + (nFixed ? ` (repaired ${nFixed} bytes)` : ''), 'ok');
     } else {
@@ -419,14 +470,14 @@ const rxHandlers = {
     rx.dirty = true;
     renderChunkMap();
     updateStats();
-    const done = img.chunks.filter((c) => c === 3).length;
-    if (done === img.nChunks && !img.complete) {
+    const done = img.okChunks;
+    if (img.nChunks && done === img.nChunks && !img.complete) {
       img.complete = true;
       const secs = (performance.now() - img.t0) / 1000;
-      $('rxstatus').textContent = `✅ Image complete — ${img.total} bytes in ${fmtTime(secs)}, carried by sound alone.`;
+      $('rxstatus').textContent = `✅ Image complete — ${done * CHUNK} bytes in ${fmtTime(secs)}, carried by sound alone.`;
       log('image complete', 'ok');
     } else if (!img.complete) {
-      $('rxstatus').textContent = `${done}/${img.nChunks} packets received. Listening…`;
+      $('rxstatus').textContent = `${done}/${img.nChunks || '?'} packets received. Listening…`;
     }
   },
   onDrop() {
@@ -441,13 +492,24 @@ function sameImage(img, h) {
   return !!img && img.session === h.session && img.w === h.width && img.h === h.height && img.mode === h.mode;
 }
 
+// grow the packet-status array (photo mode learns the packet count from its first packet)
+function growChunks(img, n) {
+  if (n <= img.chunks.length) return;
+  const c = new Uint8Array(n);
+  c.set(img.chunks);
+  img.chunks = c;
+}
+
 function newImage(h) {
-  const total = imageByteLength(h.width, h.height, h.mode);
+  const photo = h.mode === PHOTO;
+  const total = photo ? 0 : imageByteLength(h.width, h.height, h.mode);
+  const nChunks = photo ? 0 : chunkCount(h.width, h.height, h.mode); // 0 = not known yet
   rx.img = {
-    session: h.session, w: h.width, h: h.height, mode: h.mode, total,
-    nChunks: chunkCount(h.width, h.height, h.mode),
+    session: h.session, w: h.width, h: h.height, mode: h.mode, total, nChunks,
     bytes: new Uint8Array(total), have: new Uint8Array(total),
-    chunks: new Uint8Array(chunkCount(h.width, h.height, h.mode)), // 0 none, 1 receiving, 2 bad, 3 ok
+    prog: photo ? new ProgressiveImage(h.width, h.height) : null,
+    chunks: new Uint8Array(nChunks), // 0 none, 1 receiving, 2 bad, 3 ok
+    okChunks: 0,
     cur: -1, head: -1, t0: performance.now(), complete: false,
     small: document.createElement('canvas'),
   };
@@ -482,13 +544,14 @@ function drawRx() {
   if (!img) return;
   const g = img.small.getContext('2d');
   const id = g.createImageData(img.w, img.h);
-  paintPixels(id, img.bytes, img.w, img.h, img.mode, img.have);
+  if (img.mode === PHOTO) img.prog.render(id);
+  else paintPixels(id, img.bytes, img.w, img.h, img.mode, img.have);
   g.putImageData(id, 0, 0);
   const c = $('rxcanvas');
   c.height = Math.round((c.width * img.h) / img.w);
   const cg = c.getContext('2d');
   cg.clearRect(0, 0, c.width, c.height);
-  cg.imageSmoothingEnabled = false;
+  cg.imageSmoothingEnabled = img.mode === PHOTO;
   cg.drawImage(img.small, 0, 0, c.width, c.height);
   if (img.head >= 0) {
     // write-head cursor
@@ -512,7 +575,8 @@ function renderChunkMap() {
 function updateStats() {
   $('sok').textContent = rx.ok;
   $('sbad').textContent = rx.bad;
-  $('sbytes').textContent = rx.img ? rx.img.have.reduce((a, v) => a + (v === 2), 0) : 0;
+  const img = rx.img;
+  $('sbytes').textContent = !img ? 0 : img.mode === PHOTO ? img.okChunks * CHUNK : img.have.reduce((a, v) => a + (v === 2), 0);
 }
 
 $('rxreset').addEventListener('click', () => {
@@ -531,7 +595,7 @@ $('save').addEventListener('click', () => {
   const c = document.createElement('canvas');
   c.width = img.w * 8; c.height = img.h * 8;
   const g = c.getContext('2d');
-  g.imageSmoothingEnabled = false;
+  g.imageSmoothingEnabled = img.mode === PHOTO;
   g.drawImage(img.small, 0, 0, c.width, c.height);
   const a = document.createElement('a');
   a.download = 'received.png';
