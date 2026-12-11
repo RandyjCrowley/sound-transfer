@@ -1,0 +1,536 @@
+import {
+  CFG, SPEEDS, MODES, CHUNK, Receiver,
+  buildPacket, renderPacket, packetDuration, symDur,
+  encodeImage, imageByteLength, chunkCount, pixelColor,
+} from './modem.js';
+
+const $ = (id) => document.getElementById(id);
+const PACKET_GAP = 0.12; // silence between packets (s)
+
+// ---------------- routing ----------------
+function route() {
+  const tab = location.hash.slice(1) || 'home';
+  for (const v of ['home', 'send', 'receive']) $('view-' + v).hidden = v !== tab;
+  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+}
+addEventListener('hashchange', route);
+route();
+
+// ---------------- waterfall ----------------
+class Waterfall {
+  constructor(canvas, analyser, sr) {
+    this.c = canvas;
+    this.g = canvas.getContext('2d');
+    this.a = analyser;
+    this.data = new Uint8Array(analyser.frequencyBinCount);
+    this.maxBin = Math.min(this.data.length, Math.ceil((6500 / (sr / 2)) * this.data.length));
+    this.g.fillStyle = '#000';
+    this.g.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  draw() {
+    const { c, g, a, data, maxBin } = this;
+    a.getByteFrequencyData(data);
+    g.drawImage(c, -2, 0);
+    const H = c.height;
+    for (let y = 0; y < H; y++) {
+      const bin = Math.floor(((H - 1 - y) / H) * maxBin);
+      const v = data[bin] / 255;
+      g.fillStyle = heat(v);
+      g.fillRect(c.width - 2, y, 2, 1);
+    }
+  }
+}
+function heat(v) {
+  v = Math.max(0, Math.min(1, (v - 0.25) / 0.75));
+  const r = Math.round(255 * Math.min(1, v * 2.2));
+  const gg = Math.round(255 * Math.max(0, Math.min(1, v * 2 - 0.5)));
+  const b = Math.round(255 * (v < 0.4 ? v * 2 : Math.max(0, 1 - (v - 0.4) * 3)));
+  return `rgb(${r},${gg},${b})`;
+}
+
+// ---------------- shared image helpers ----------------
+// Paint a decoded byte stream to an ImageData; `have` (optional) masks unknown bytes.
+function paintPixels(img, bytes, w, h, mode, have) {
+  const d = img.data;
+  for (let p = 0; p < w * h; p++) {
+    const bi = mode === 0 ? p : mode === 1 ? p >> 1 : p >> 3;
+    const o = p * 4;
+    if (have && !have[bi]) { d[o + 3] = 0; continue; }
+    const [r, g, b] = pixelColor(bytes, p, mode);
+    d[o] = r; d[o + 1] = g; d[o + 2] = b; d[o + 3] = 255;
+  }
+}
+
+function pixelsPerByte(mode) { return mode === 0 ? 1 : mode === 1 ? 2 : 8; }
+
+// =====================================================================
+// SENDER
+// =====================================================================
+const tx = {
+  source: null, // canvas/img/video frame to send
+  w: 64, h: 48, mode: 1, speed: 1, passes: 1,
+  bytes: null,
+  small: document.createElement('canvas'),
+  ctx: null, playing: false, schedule: [], sources: [], timer: 0,
+};
+
+function readOpts() {
+  const [w, h] = $('size').value.split('x').map(Number);
+  Object.assign(tx, { w, h, mode: +$('mode').value, speed: +$('speed').value, passes: +$('passes').value });
+}
+
+function prepareImage() {
+  readOpts();
+  const n = chunkCount(tx.w, tx.h, tx.mode) * tx.passes;
+  const secs = n * (packetDuration(tx.speed) + PACKET_GAP);
+  const bps = Math.round(16 / symDur(tx.speed));
+  $('estimate').textContent =
+    `${imageByteLength(tx.w, tx.h, tx.mode)} bytes · ${n} packets · ~${fmtTime(secs)} at ${bps} bit/s raw`;
+  if (!tx.source) return;
+  const s = tx.small;
+  s.width = tx.w; s.height = tx.h;
+  const g = s.getContext('2d', { willReadFrequently: true });
+  const sw = tx.source.videoWidth || tx.source.naturalWidth || tx.source.width;
+  const sh = tx.source.videoHeight || tx.source.naturalHeight || tx.source.height;
+  // cover-crop to 4:3
+  const scale = Math.max(tx.w / sw, tx.h / sh);
+  const dw = sw * scale, dh = sh * scale;
+  g.drawImage(tx.source, (tx.w - dw) / 2, (tx.h - dh) / 2, dw, dh);
+  const rgba = g.getImageData(0, 0, tx.w, tx.h).data;
+  tx.bytes = encodeImage(rgba, tx.w, tx.h, tx.mode);
+  drawTxPreview(-1);
+  $('transmit').disabled = tx.playing;
+  if (!tx.playing) $('txstatus').textContent = 'Ready. Press Transmit (volume up!).';
+}
+
+// Draw the quantized preview; highlight the chunk being sent, dim what's not sent yet.
+function drawTxPreview(curChunk, sentUpTo = -1) {
+  const { w, h, mode, bytes } = tx;
+  const s = tx.small;
+  const g = s.getContext('2d');
+  const img = g.createImageData(w, h);
+  paintPixels(img, bytes, w, h, mode);
+  g.putImageData(img, 0, 0);
+  const c = $('txcanvas');
+  const cg = c.getContext('2d');
+  c.height = Math.round((c.width * h) / w);
+  cg.imageSmoothingEnabled = false;
+  cg.drawImage(s, 0, 0, c.width, c.height);
+  if (curChunk < 0) return;
+  const ppb = pixelsPerByte(mode);
+  const px = c.width / w;
+  const shade = (fromPix, toPix, style) => {
+    cg.fillStyle = style;
+    for (let p = fromPix; p < Math.min(toPix, w * h); ) {
+      const y = Math.floor(p / w), x = p % w;
+      const run = Math.min(w - x, toPix - p);
+      cg.fillRect(x * px, y * px, run * px, px);
+      p += run;
+    }
+  };
+  const a = curChunk * CHUNK * ppb, b = (curChunk + 1) * CHUNK * ppb;
+  if (sentUpTo >= 0) shade((sentUpTo + 1) * CHUNK * ppb, w * h, 'rgba(13,17,23,0.7)');
+  shade(a, b, 'rgba(88,166,255,0.45)');
+}
+
+function setSource(el) {
+  tx.source = el;
+  prepareImage();
+}
+
+$('file').addEventListener('change', (e) => loadFile(e.target.files[0]));
+const drop = $('drop');
+drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+drop.addEventListener('drop', (e) => {
+  e.preventDefault(); drop.classList.remove('over');
+  loadFile(e.dataTransfer.files[0]);
+});
+function loadFile(f) {
+  if (!f) return;
+  const img = new Image();
+  img.onload = () => setSource(img);
+  img.src = URL.createObjectURL(f);
+}
+['size', 'mode', 'speed', 'passes'].forEach((id) => $(id).addEventListener('change', prepareImage));
+
+$('sample').addEventListener('click', () => setSource(sampleImage()));
+
+let camStream = null;
+$('camera').addEventListener('click', async () => {
+  const v = $('camvideo');
+  if (!camStream) {
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    } catch (err) {
+      $('txstatus').textContent = 'Camera unavailable: ' + err.message;
+      return;
+    }
+    v.srcObject = camStream; v.hidden = false; await v.play();
+    $('camera').textContent = '📸 Capture';
+  } else {
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    c.getContext('2d').drawImage(v, 0, 0);
+    camStream.getTracks().forEach((t) => t.stop());
+    camStream = null; v.hidden = true;
+    $('camera').textContent = 'Use camera snapshot';
+    setSource(c);
+  }
+});
+
+function sampleImage() {
+  const c = document.createElement('canvas');
+  c.width = 320; c.height = 240;
+  const g = c.getContext('2d');
+  const sky = g.createLinearGradient(0, 0, 0, 240);
+  sky.addColorStop(0, '#1e3c72'); sky.addColorStop(0.6, '#f7797d'); sky.addColorStop(1, '#fbd786');
+  g.fillStyle = sky; g.fillRect(0, 0, 320, 240);
+  g.fillStyle = '#fff3b0'; g.beginPath(); g.arc(230, 120, 38, 0, Math.PI * 2); g.fill();
+  g.fillStyle = '#2d1b4e';
+  g.beginPath(); g.moveTo(0, 240); g.lineTo(0, 170); g.lineTo(70, 110); g.lineTo(130, 160);
+  g.lineTo(190, 100); g.lineTo(260, 165); g.lineTo(320, 130); g.lineTo(320, 240); g.fill();
+  g.fillStyle = '#140c26';
+  g.beginPath(); g.moveTo(0, 240); g.lineTo(0, 200); g.lineTo(90, 175); g.lineTo(170, 205);
+  g.lineTo(250, 185); g.lineTo(320, 210); g.lineTo(320, 240); g.fill();
+  g.fillStyle = '#ffffff'; g.font = 'bold 44px system-ui, sans-serif'; g.textAlign = 'center';
+  g.fillText('HELLO', 110, 70);
+  return c;
+}
+
+// ---- transmission ----
+$('transmit').addEventListener('click', startTx);
+$('stop').addEventListener('click', () => stopTx('Stopped.'));
+
+async function startTx() {
+  if (!tx.bytes) return;
+  readOpts();
+  prepareImage();
+  if (!tx.ctx) {
+    tx.ctx = new AudioContext();
+    tx.out = tx.ctx.createGain();
+    tx.analyser = tx.ctx.createAnalyser();
+    tx.analyser.fftSize = 2048;
+    tx.analyser.smoothingTimeConstant = 0;
+    tx.out.connect(tx.analyser);
+    tx.analyser.connect(tx.ctx.destination);
+    tx.wf = new Waterfall($('txwaterfall'), tx.analyser, tx.ctx.sampleRate);
+  }
+  await tx.ctx.resume();
+  const session = (Math.random() * 256) | 0;
+  const nChunks = chunkCount(tx.w, tx.h, tx.mode);
+  const queue = [];
+  for (let p = 0; p < tx.passes; p++) for (let c = 0; c < nChunks; c++) queue.push(c);
+  Object.assign(tx, { playing: true, queue, qi: 0, session, nChunks, schedule: [], sources: [],
+    nextTime: tx.ctx.currentTime + 0.3 });
+  $('transmit').disabled = true;
+  $('stop').disabled = false;
+  tx.timer = setInterval(pumpTx, 50);
+  pumpTx();
+  requestAnimationFrame(txFrame);
+}
+
+function pumpTx() {
+  const { ctx } = tx;
+  while (tx.playing && tx.qi < tx.queue.length && tx.nextTime < ctx.currentTime + 1.5) {
+    const chunkIdx = tx.queue[tx.qi];
+    const payload = new Uint8Array(CHUNK);
+    payload.set(tx.bytes.subarray(chunkIdx * CHUNK, (chunkIdx + 1) * CHUNK));
+    const pkt = buildPacket({ session: tx.session, chunkIdx, width: tx.w, height: tx.h, mode: tx.mode, payload });
+    const pcm = renderPacket(pkt, ctx.sampleRate, tx.speed);
+    const buf = ctx.createBuffer(1, pcm.length, ctx.sampleRate);
+    buf.copyToChannel(pcm, 0);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(tx.out);
+    src.start(tx.nextTime);
+    const end = tx.nextTime + pcm.length / ctx.sampleRate;
+    tx.schedule.push({ start: tx.nextTime, end, chunkIdx, n: tx.qi });
+    tx.sources.push(src);
+    tx.nextTime = end + PACKET_GAP;
+    tx.qi++;
+  }
+}
+
+function txFrame() {
+  if (tx.wf) tx.wf.draw();
+  if (!tx.playing) return;
+  const t = tx.ctx.currentTime;
+  const cur = tx.schedule.find((s) => t >= s.start && t < s.end + PACKET_GAP);
+  const total = tx.queue.length;
+  if (cur) {
+    const frac = (cur.n + Math.min(1, (t - cur.start) / (cur.end - cur.start))) / total;
+    $('txbar').style.width = (frac * 100).toFixed(1) + '%';
+    const pass = Math.floor(cur.n / tx.nChunks) + 1;
+    const left = tx.schedule.length ? (total - cur.n) * (cur.end - cur.start + PACKET_GAP) : 0;
+    $('txstatus').textContent =
+      `Sending packet ${cur.chunkIdx + 1}/${tx.nChunks}` + (tx.passes > 1 ? ` (pass ${pass}/${tx.passes})` : '') +
+      ` · ~${fmtTime(left)} left`;
+    const sentUpTo = pass > 1 ? tx.nChunks : cur.chunkIdx - 1;
+    drawTxPreview(cur.chunkIdx, pass > 1 ? -1 : sentUpTo);
+  }
+  const last = tx.schedule[tx.schedule.length - 1];
+  if (tx.qi >= total && last && t > last.end) {
+    stopTx('Done! Transmission finished.');
+    $('txbar').style.width = '100%';
+    return;
+  }
+  requestAnimationFrame(txFrame);
+}
+
+function stopTx(msg) {
+  tx.playing = false;
+  clearInterval(tx.timer);
+  tx.sources.forEach((s) => { try { s.stop(); } catch {} });
+  tx.sources = [];
+  $('transmit').disabled = !tx.bytes;
+  $('stop').disabled = true;
+  $('txstatus').textContent = msg;
+  if (tx.bytes) drawTxPreview(-1);
+  // keep the waterfall scrolling briefly
+  const until = performance.now() + 1500;
+  const spin = () => { if (tx.wf) tx.wf.draw(); if (!tx.playing && performance.now() < until) requestAnimationFrame(spin); };
+  requestAnimationFrame(spin);
+}
+
+prepareImage();
+
+// =====================================================================
+// RECEIVER
+// =====================================================================
+const rx = { ctx: null, img: null, conf: 0, ok: 0, bad: 0, locked: false, dirty: false };
+
+const WORKLET = `
+class Tap extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(2048); this.n = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (ch) {
+      for (let i = 0; i < ch.length; i++) {
+        this.buf[this.n++] = ch[i];
+        if (this.n === this.buf.length) { this.port.postMessage(this.buf.slice(0)); this.n = 0; }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('tap', Tap);`;
+
+$('listen').addEventListener('click', async () => {
+  if (rx.ctx) return stopListening();
+  try {
+    rx.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+    });
+  } catch (err) {
+    $('rxstatus').textContent = 'Microphone unavailable: ' + err.message + ' (needs HTTPS and permission)';
+    return;
+  }
+  const ctx = (rx.ctx = new AudioContext());
+  await ctx.resume();
+  const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
+  await ctx.audioWorklet.addModule(url);
+  const src = ctx.createMediaStreamSource(rx.stream);
+  const tap = new AudioWorkletNode(ctx, 'tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+  const mute = ctx.createGain();
+  mute.gain.value = 0;
+  src.connect(tap).connect(mute).connect(ctx.destination);
+  rx.analyser = ctx.createAnalyser();
+  rx.analyser.fftSize = 2048;
+  rx.analyser.smoothingTimeConstant = 0;
+  src.connect(rx.analyser);
+  rx.wf = new Waterfall($('rxwaterfall'), rx.analyser, ctx.sampleRate);
+  rx.td = new Float32Array(rx.analyser.fftSize);
+  rx.receiver = new Receiver(ctx.sampleRate, rxHandlers);
+  tap.port.onmessage = (e) => rx.receiver.push(e.data);
+  $('listen').textContent = '⏹ Stop listening';
+  $('rxstatus').textContent = `Listening at ${ctx.sampleRate} Hz… waiting for a transmission.`;
+  log(`mic open · ${ctx.sampleRate} Hz`);
+  requestAnimationFrame(rxFrame);
+});
+
+function stopListening() {
+  rx.stream.getTracks().forEach((t) => t.stop());
+  rx.ctx.close();
+  rx.ctx = null;
+  $('listen').textContent = '🎤 Start listening';
+  $('rxstatus').textContent = 'Stopped listening.';
+}
+
+const rxHandlers = {
+  onLock(speedId) {
+    rx.locked = true;
+    $('sspeed').textContent = SPEEDS[speedId].name;
+  },
+  onHeader(h) {
+    const img = rx.img;
+    if (!img || img.session !== h.session || img.w !== h.width || img.h !== h.height || img.mode !== h.mode) newImage(h);
+    rx.img.cur = h.chunkIdx;
+    if (rx.img.chunks[h.chunkIdx] !== 3) rx.img.chunks[h.chunkIdx] = 1;
+    rx.dirty = true;
+    renderChunkMap();
+    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${rx.img.nChunks}…`;
+  },
+  onBytes(h, from, bytes) {
+    const img = rx.img;
+    if (!img || img.chunks[h.chunkIdx] === 3) return;
+    for (let j = 0; j < bytes.length; j++) {
+      const i = h.chunkIdx * CHUNK + from + j;
+      if (i < img.total && img.have[i] !== 2) { img.bytes[i] = bytes[j]; img.have[i] = 1; }
+    }
+    img.head = h.chunkIdx * CHUNK + from + bytes.length;
+    rx.dirty = true;
+  },
+  onPacket(h, payload, ok) {
+    rx.locked = false;
+    const img = rx.img;
+    if (!img) return;
+    img.cur = -1;
+    img.head = -1;
+    if (ok) {
+      rx.ok++;
+      if (img.chunks[h.chunkIdx] !== 3) {
+        for (let j = 0; j < CHUNK; j++) {
+          const i = h.chunkIdx * CHUNK + j;
+          if (i < img.total) { img.bytes[i] = payload[j]; img.have[i] = 2; }
+        }
+        img.chunks[h.chunkIdx] = 3;
+      }
+      log(`packet ${h.chunkIdx + 1} ✓`, 'ok');
+    } else {
+      rx.bad++;
+      if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 2;
+      log(`packet ${h.chunkIdx + 1} ✗ checksum failed`, 'bad');
+    }
+    rx.dirty = true;
+    renderChunkMap();
+    updateStats();
+    const done = img.chunks.filter((c) => c === 3).length;
+    if (done === img.nChunks && !img.complete) {
+      img.complete = true;
+      const secs = (performance.now() - img.t0) / 1000;
+      $('rxstatus').textContent = `✅ Image complete — ${img.total} bytes in ${fmtTime(secs)}, carried by sound alone.`;
+      log('image complete', 'ok');
+    } else if (!img.complete) {
+      $('rxstatus').textContent = `${done}/${img.nChunks} packets received. Listening…`;
+    }
+  },
+  onDrop() {
+    rx.locked = false;
+  },
+  onSymbol(conf) {
+    rx.conf = rx.conf * 0.8 + conf * 0.2;
+  },
+};
+
+function newImage(h) {
+  const total = imageByteLength(h.width, h.height, h.mode);
+  rx.img = {
+    session: h.session, w: h.width, h: h.height, mode: h.mode, total,
+    nChunks: chunkCount(h.width, h.height, h.mode),
+    bytes: new Uint8Array(total), have: new Uint8Array(total),
+    chunks: new Uint8Array(chunkCount(h.width, h.height, h.mode)), // 0 none, 1 receiving, 2 bad, 3 ok
+    cur: -1, head: -1, t0: performance.now(), complete: false,
+    small: document.createElement('canvas'),
+  };
+  rx.img.small.width = h.width;
+  rx.img.small.height = h.height;
+  rx.ok = 0; rx.bad = 0;
+  $('save').disabled = false;
+  log(`new image ${h.width}×${h.height} · ${MODES[h.mode].name}`);
+  renderChunkMap();
+  updateStats();
+}
+
+function rxFrame() {
+  if (!rx.ctx) return;
+  rx.wf.draw();
+  rx.analyser.getFloatTimeDomainData(rx.td);
+  let e = 0;
+  for (const v of rx.td) e += v * v;
+  const db = 10 * Math.log10(e / rx.td.length + 1e-12);
+  $('mlevel').style.width = Math.max(0, Math.min(100, (db + 70) * 1.6)) + '%';
+  const lock = rx.locked ? 1 : Math.min(1, (rx.receiver.lastNcc || 0) / CFG.threshold);
+  $('mlock').style.width = lock * 100 + '%';
+  $('mlock').style.background = rx.locked ? 'var(--accent)' : 'var(--accent2)';
+  $('mconf').style.width = rx.conf * 100 + '%';
+  if (rx.dirty) drawRx();
+  requestAnimationFrame(rxFrame);
+}
+
+function drawRx() {
+  rx.dirty = false;
+  const img = rx.img;
+  if (!img) return;
+  const g = img.small.getContext('2d');
+  const id = g.createImageData(img.w, img.h);
+  paintPixels(id, img.bytes, img.w, img.h, img.mode, img.have);
+  g.putImageData(id, 0, 0);
+  const c = $('rxcanvas');
+  c.height = Math.round((c.width * img.h) / img.w);
+  const cg = c.getContext('2d');
+  cg.clearRect(0, 0, c.width, c.height);
+  cg.imageSmoothingEnabled = false;
+  cg.drawImage(img.small, 0, 0, c.width, c.height);
+  if (img.head >= 0) {
+    // write-head cursor
+    const p = Math.min(img.w * img.h - 1, img.head * pixelsPerByte(img.mode));
+    const px = c.width / img.w;
+    cg.fillStyle = '#58a6ff';
+    cg.fillRect((p % img.w) * px, Math.floor(p / img.w) * px, px, px);
+  }
+  updateStats();
+}
+
+function renderChunkMap() {
+  const img = rx.img;
+  const el = $('chunkmap');
+  if (!img) { el.innerHTML = ''; return; }
+  const cls = ['', 'prov', 'bad', 'ok'];
+  el.innerHTML = Array.from(img.chunks, (c, i) =>
+    `<i class="${cls[c]}${i === img.cur ? ' cur' : ''}" title="packet ${i + 1}"></i>`).join('');
+}
+
+function updateStats() {
+  $('sok').textContent = rx.ok;
+  $('sbad').textContent = rx.bad;
+  $('sbytes').textContent = rx.img ? rx.img.have.reduce((a, v) => a + (v === 2), 0) : 0;
+}
+
+$('rxreset').addEventListener('click', () => {
+  rx.img = null; rx.ok = 0; rx.bad = 0;
+  const c = $('rxcanvas');
+  c.getContext('2d').clearRect(0, 0, c.width, c.height);
+  renderChunkMap(); updateStats();
+  $('save').disabled = true;
+  $('log').innerHTML = '';
+  if (rx.receiver) rx.receiver.reset();
+});
+
+$('save').addEventListener('click', () => {
+  const img = rx.img;
+  if (!img) return;
+  const c = document.createElement('canvas');
+  c.width = img.w * 8; c.height = img.h * 8;
+  const g = c.getContext('2d');
+  g.imageSmoothingEnabled = false;
+  g.drawImage(img.small, 0, 0, c.width, c.height);
+  const a = document.createElement('a');
+  a.download = 'received.png';
+  a.href = c.toDataURL('image/png');
+  a.click();
+});
+
+function log(msg, cls = '') {
+  const li = document.createElement('li');
+  li.className = cls;
+  li.textContent = `${new Date().toLocaleTimeString()}  ${msg}`;
+  const ul = $('log');
+  ul.prepend(li);
+  while (ul.children.length > 60) ul.lastChild.remove();
+}
+
+function fmtTime(s) {
+  s = Math.round(s);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
+}
