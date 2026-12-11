@@ -54,13 +54,14 @@
         <h2>1 · Image</h2>
         <label class="drop" id="drop">
           <input type="file" id="file" accept="image/*" hidden>
+          <input type="file" id="camfile" accept="image/*" capture="environment" hidden>
           <span>Drop an image here or <u>browse</u></span>
         </label>
         <div class="row">
           <button id="sample" class="ghost">Use sample image</button>
           <button id="camera" class="ghost">Use camera snapshot</button>
         </div>
-        <video id="camvideo" playsinline muted hidden></video>
+        <video id="camvideo" autoplay playsinline muted hidden></video>
         <div class="row opts">
           <label>Size
             <select id="size">

@@ -192,35 +192,82 @@ drop.addEventListener('drop', (e) => {
 function loadFile(f) {
   if (!f) return;
   const img = new Image();
-  img.onload = () => setSource(img);
+  img.onload = () => {
+    setSource(img);
+    if (isTouch) $('txcanvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+  img.onerror = () => { $('txstatus').textContent = `Couldn't read that image (${f.type || 'unknown type'}). Try a JPEG or PNG.`; };
   img.src = URL.createObjectURL(f);
 }
 ['size', 'mode', 'speed', 'passes', 'quality'].forEach((id) => $(id).addEventListener('change', prepareImage));
 
 $('sample').addEventListener('click', () => setSource(sampleImage()));
 
+// Camera: phones/tablets use the native camera (most reliable, esp. iOS);
+// desktops show a live preview with a Capture button.
+const isTouch = matchMedia('(pointer: coarse)').matches;
 let camStream = null;
-$('camera').addEventListener('click', async () => {
-  const v = $('camvideo');
-  if (!camStream) {
-    try {
-      camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
-    } catch (err) {
-      $('txstatus').textContent = 'Camera unavailable: ' + err.message;
-      return;
-    }
-    v.srcObject = camStream; v.hidden = false; await v.play();
-    $('camera').textContent = '📸 Capture';
-  } else {
-    const c = document.createElement('canvas');
-    c.width = v.videoWidth; c.height = v.videoHeight;
-    c.getContext('2d').drawImage(v, 0, 0);
-    camStream.getTracks().forEach((t) => t.stop());
-    camStream = null; v.hidden = true;
-    $('camera').textContent = 'Use camera snapshot';
-    setSource(c);
+$('camfile').addEventListener('change', (e) => loadFile(e.target.files[0]));
+
+$('camera').addEventListener('click', () => {
+  if (camStream) return captureFrame();
+  if (isTouch || !navigator.mediaDevices?.getUserMedia) {
+    $('camfile').value = '';
+    $('camfile').click();
+    return;
   }
+  openCamera();
 });
+
+async function openCamera() {
+  const v = $('camvideo');
+  $('camera').disabled = true;
+  $('txstatus').textContent = 'Opening camera…';
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+  } catch (err) {
+    camStream = null;
+    $('camera').disabled = false;
+    $('txstatus').textContent = `Camera unavailable: ${err.name === 'NotAllowedError' ? 'permission denied' : err.message}. ` +
+      'You can still drop or browse for a photo.';
+    return;
+  }
+  v.muted = true;
+  v.playsInline = true;
+  v.srcObject = camStream;
+  v.hidden = false;
+  try { await v.play(); } catch { /* autoplay attr takes over */ }
+  // wait for real frames before allowing capture
+  for (let i = 0; i < 50 && !v.videoWidth; i++) await new Promise((r) => setTimeout(r, 100));
+  $('camera').disabled = false;
+  if (!v.videoWidth) {
+    stopCamera();
+    $('txstatus').textContent = 'The camera opened but sent no picture. Close other apps using it and try again.';
+    return;
+  }
+  $('camera').textContent = '📸 Capture';
+  $('txstatus').textContent = 'Camera on. Press Capture to take the snapshot.';
+}
+
+function captureFrame() {
+  const v = $('camvideo');
+  if (!v.videoWidth) { $('txstatus').textContent = 'Camera not ready yet, one moment…'; return; }
+  const c = document.createElement('canvas');
+  c.width = v.videoWidth;
+  c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  stopCamera();
+  setSource(c);
+}
+
+function stopCamera() {
+  const v = $('camvideo');
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  camStream = null;
+  v.srcObject = null;
+  v.hidden = true;
+  $('camera').textContent = 'Use camera snapshot';
+}
 
 function sampleImage() {
   const c = document.createElement('canvas');
@@ -359,33 +406,69 @@ registerProcessor('tap', Tap);`;
 
 $('listen').addEventListener('click', async () => {
   if (rx.ctx) return stopListening();
+  // Create and resume the AudioContext inside the click itself: Safari only lets
+  // audio start from a user gesture, and the permission prompt below breaks that.
+  const ctx = new AudioContext();
+  ctx.resume().catch(() => {});
+  const fail = (msg) => {
+    $('rxstatus').textContent = msg;
+    log(msg, 'bad');
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    ctx.close().catch(() => {});
+  };
+  let stream = null;
+  if (!navigator.mediaDevices?.getUserMedia) return fail('This browser has no microphone access here (it needs HTTPS).');
   try {
-    rx.stream = await navigator.mediaDevices.getUserMedia({
+    stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
     });
   } catch (err) {
-    $('rxstatus').textContent = 'Microphone unavailable: ' + err.message + ' (needs HTTPS and permission)';
-    return;
+    return fail(`Microphone unavailable: ${err.name === 'NotAllowedError' ? 'permission denied' : err.message}.`);
   }
-  const ctx = (rx.ctx = new AudioContext());
-  await ctx.resume();
-  const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
-  await ctx.audioWorklet.addModule(url);
-  const src = ctx.createMediaStreamSource(rx.stream);
-  const tap = new AudioWorkletNode(ctx, 'tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
-  const mute = ctx.createGain();
-  mute.gain.value = 0;
-  src.connect(tap).connect(mute).connect(ctx.destination);
-  rx.analyser = ctx.createAnalyser();
-  rx.analyser.fftSize = 2048;
-  rx.analyser.smoothingTimeConstant = 0;
-  src.connect(rx.analyser);
-  rx.wf = new Waterfall($('rxwaterfall'), rx.analyser, ctx.sampleRate);
-  rx.td = new Float32Array(rx.analyser.fftSize);
-  rx.receiver = new Receiver(ctx.sampleRate, rxHandlers);
-  tap.port.onmessage = (e) => rx.receiver.push(e.data);
+  try {
+    const src = ctx.createMediaStreamSource(stream);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    mute.connect(ctx.destination);
+    rx.receiver = new Receiver(ctx.sampleRate, rxHandlers);
+    let tap = null;
+    if (ctx.audioWorklet) {
+      try {
+        const url = URL.createObjectURL(new Blob([WORKLET], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(url);
+        tap = new AudioWorkletNode(ctx, 'tap', { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1 });
+        tap.port.onmessage = (e) => rx.receiver.push(e.data);
+      } catch { tap = null; }
+    }
+    if (!tap) {
+      // older browsers: ScriptProcessor fallback
+      tap = ctx.createScriptProcessor(4096, 1, 1);
+      tap.onaudioprocess = (e) => rx.receiver.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    }
+    src.connect(tap);
+    tap.connect(mute);
+    rx.analyser = ctx.createAnalyser();
+    rx.analyser.fftSize = 2048;
+    rx.analyser.smoothingTimeConstant = 0;
+    src.connect(rx.analyser);
+    rx.wf = new Waterfall($('rxwaterfall'), rx.analyser, ctx.sampleRate);
+    rx.td = new Float32Array(rx.analyser.fftSize);
+  } catch (err) {
+    return fail('Audio setup failed: ' + err.message);
+  }
+  rx.ctx = ctx;
+  rx.stream = stream;
   $('listen').textContent = '⏹ Stop listening';
-  $('rxstatus').textContent = `Listening at ${ctx.sampleRate} Hz… waiting for a transmission.`;
+  if (ctx.state !== 'running') {
+    $('rxstatus').textContent = 'Tap anywhere on the page to start listening.';
+    const kick = () => ctx.resume().then(() => {
+      if (ctx.state === 'running') $('rxstatus').textContent = `Listening at ${ctx.sampleRate} Hz… waiting for a transmission.`;
+    });
+    document.addEventListener('pointerdown', kick, { once: true });
+    kick();
+  } else {
+    $('rxstatus').textContent = `Listening at ${ctx.sampleRate} Hz… waiting for a transmission.`;
+  }
   log(`mic open · ${ctx.sampleRate} Hz`);
   requestAnimationFrame(rxFrame);
 });
