@@ -1,42 +1,56 @@
+import { rsEncode, rsDecode } from './rs.js';
+
 // Acoustic modem: bytes <-> audio.
 //
-// Modulation: 4 parallel 16-FSK channels (MFSK). Every symbol plays 4 tones at
-// once, one per channel, each carrying 4 bits -> 2 bytes per symbol. Channels are
-// interleaved across the band so tones inside one channel sit 250 Hz apart.
+// Modulation: 8 parallel 16-FSK channels (MFSK). Every symbol plays 8 tones at
+// once, one per channel, each carrying 4 bits -> 4 bytes per symbol. Channels are
+// interleaved across the band so tones inside one channel sit 375 Hz apart.
 // The receiver only asks "which of my 16 tones is loudest?" per channel, so it
 // needs no volume calibration.
+//
+// Tones are spaced exactly 1/window apart and the receiver uses a rectangular
+// window, so all 128 tones are orthogonal (like OFDM): no leakage between them.
+// A short guard before each window absorbs echoes of the previous symbol.
+//
+// Every packet carries 22 Reed-Solomon parity bytes, so up to 11 wrong bytes per
+// packet are repaired.
 //
 // Framing: every packet starts with a chirp. The receiver finds it with an FFT
 // cross-correlation, which gives sample-accurate timing for the symbols after it.
 // Each speed uses a different chirp shape, so the receiver detects speed too.
 
 export const CFG = {
-  numChannels: 4,
+  numChannels: 8,
   tonesPerChannel: 16,
-  baseFreq: 1200,
-  spacing: 62.5, // Hz between adjacent tones (whole band 1200..5137 Hz)
-  chirpDur: 0.12,
+  baseFreq: 1000,
+  spacing: 46.875, // Hz between adjacent tones (whole band 1000..6953 Hz)
+  chirpDur: 0.08,
   chirpF0: 1000,
-  chirpF1: 5500,
-  gapDur: 0.03,
-  tailDur: 0.06,
+  chirpF1: 6000,
+  gapDur: 0.02,
+  tailDur: 0.04,
   chirpAmp: 0.8,
   toneAmp: 0.8, // split across the channels
   threshold: 0.2, // normalized correlation needed to lock onto a chirp
 };
 
+// pre = guard before the analysis window (echo + ramp), win = analysis window
+// (a whole number of 1/spacing periods), post = ramp-out after it.
 export const SPEEDS = [
-  { id: 0, name: 'Robust', tone: 0.09, guard: 0.025 },
-  { id: 1, name: 'Normal', tone: 0.055, guard: 0.018 },
-  { id: 2, name: 'Fast', tone: 0.032, guard: 0.012 },
+  { id: 0, name: 'Robust', pre: 0.02, win: 4 / CFG.spacing, post: 0.005 },
+  { id: 1, name: 'Normal', pre: 0.012, win: 2 / CFG.spacing, post: 0.004 },
+  { id: 2, name: 'Fast', pre: 0.008, win: 1 / CFG.spacing, post: 0.003 },
 ];
 
-// Packet: 8-byte header + 48-byte payload + CRC16 = 58 bytes = 29 symbols.
+// Packet: 8-byte header + 96-byte payload + CRC16 + 22 RS parity = 128 bytes = 32 symbols.
 export const MAGIC = 0xa5;
 export const HDR = 8;
-export const CHUNK = 48;
-export const PKT_LEN = HDR + CHUNK + 2;
-export const PKT_SYMS = PKT_LEN / 2;
+export const CHUNK = 96;
+export const PARITY = 22;
+export const DATA_LEN = HDR + CHUNK + 2;
+export const PKT_LEN = DATA_LEN + PARITY;
+export const BYTES_PER_SYM = CFG.numChannels / 2;
+export const PKT_SYMS = PKT_LEN / BYTES_PER_SYM;
 
 export const MODES = [
   { id: 0, name: 'Color (RGB332, 256 colors)', bitsPerPixel: 8 },
@@ -50,7 +64,7 @@ export function toneFreq(ch, v) {
 
 export function symDur(speedId) {
   const s = SPEEDS[speedId];
-  return s.tone + s.guard;
+  return s.pre + s.win + s.post;
 }
 
 // Offset (seconds from chirp start) of symbol k.
@@ -83,7 +97,7 @@ export function crc16(bytes, start, end) {
 
 // ---------- packets ----------
 export function buildPacket({ session, chunkIdx, width, height, mode, payload }) {
-  const p = new Uint8Array(PKT_LEN);
+  const p = new Uint8Array(DATA_LEN);
   p[0] = MAGIC;
   p[1] = session & 0xff;
   p[2] = (chunkIdx >> 8) & 0xff;
@@ -96,7 +110,7 @@ export function buildPacket({ session, chunkIdx, width, height, mode, payload })
   const c = crc16(p, 0, HDR + CHUNK);
   p[HDR + CHUNK] = c >> 8;
   p[HDR + CHUNK + 1] = c & 0xff;
-  return p;
+  return rsEncode(p, PARITY);
 }
 
 export function parseHeader(b) {
@@ -143,12 +157,16 @@ export function makeChirp(sr, speedId) {
   return out;
 }
 
+// byte j of a symbol -> channels 2j (high nibble) and 2j+1 (low nibble)
 export function bytesToSymbols(bytes) {
   const syms = [];
-  for (let i = 0; i < bytes.length; i += 2) {
-    const a = bytes[i];
-    const b = bytes[i + 1] ?? 0;
-    syms.push([a >> 4, a & 15, b >> 4, b & 15]);
+  for (let i = 0; i < bytes.length; i += BYTES_PER_SYM) {
+    const sym = [];
+    for (let j = 0; j < BYTES_PER_SYM; j++) {
+      const b = bytes[i + j] ?? 0;
+      sym.push(b >> 4, b & 15);
+    }
+    syms.push(sym);
   }
   return syms;
 }
@@ -161,15 +179,15 @@ export function renderPacket(bytes, sr, speedId) {
   const chirp = makeChirp(sr, speedId);
   for (let i = 0; i < chirp.length; i++) out[i] = chirp[i] * CFG.chirpAmp;
 
-  const toneLen = Math.round(sp.tone * sr);
-  const ramp = Math.round(0.003 * sr);
+  const toneLen = Math.round(symDur(speedId) * sr);
+  const ramp = Math.round(0.002 * sr);
   const amp = CFG.toneAmp / CFG.numChannels;
   syms.forEach((sym, k) => {
     const start = Math.round(symOffset(speedId, k) * sr);
     for (let ch = 0; ch < CFG.numChannels; ch++) {
       const w = (2 * Math.PI * toneFreq(ch, sym[ch])) / sr;
-      // random start phase keeps the 4-tone sum from peaking
-      const ph0 = ch * 1.7;
+      // spread start phases so the 8-tone sum doesn't peak
+      const ph0 = (ch * ch * Math.PI) / CFG.numChannels;
       for (let i = 0; i < toneLen; i++) {
         let env = 1;
         if (i < ramp) env = 0.5 - 0.5 * Math.cos((Math.PI * i) / ramp);
@@ -283,7 +301,6 @@ export class Receiver {
     for (let ch = 0; ch < CFG.numChannels; ch++)
       for (let v = 0; v < CFG.tonesPerChannel; v++)
         this.coeffs.push(2 * Math.cos((2 * Math.PI * toneFreq(ch, v)) / sr));
-    this.windows = new Map();
 
     this.state = 'search';
     this.searchPos = 0;
@@ -381,27 +398,18 @@ export class Receiver {
     return true;
   }
 
-  window(n) {
-    if (!this.windows.has(n)) {
-      const w = new Float32Array(n);
-      for (let i = 0; i < n; i++) w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
-      this.windows.set(n, w);
-    }
-    return this.windows.get(n);
-  }
-
+  // Rectangular analysis window, entirely inside the steady part of the tone.
   symbolRange(k) {
     const sp = SPEEDS[this.speedId];
     const st = this.packetStart + Math.round(symOffset(this.speedId, k) * this.sr);
-    const a = st + Math.round(0.004 * this.sr);
-    const b = st + Math.round((sp.tone - 0.002) * this.sr);
+    const a = st + Math.round(sp.pre * this.sr);
+    const b = a + Math.round(sp.win * this.sr);
     return [a, b];
   }
 
   decodeSymbol(k) {
     const [a, b] = this.symbolRange(k);
     const n = b - a;
-    const w = this.window(n);
     const nT = this.coeffs.length;
     const s1 = new Float64Array(nT);
     const s2 = new Float64Array(nT);
@@ -409,7 +417,7 @@ export class Receiver {
     const off = a - this.base;
     const samples = this.samples;
     for (let i = 0; i < n; i++) {
-      const x = samples[off + i] * w[i];
+      const x = samples[off + i];
       for (let t = 0; t < nT; t++) {
         const s0 = x + coeffs[t] * s1[t] - s2[t];
         s2[t] = s1[t];
@@ -439,33 +447,46 @@ export class Receiver {
     if (this.end < need) return false;
     const { vals, conf } = this.decodeSymbol(this.symIdx);
     this.h.onSymbol?.(conf);
-    const i = this.symIdx * 2;
-    this.bytes[i] = (vals[0] << 4) | vals[1];
-    this.bytes[i + 1] = (vals[2] << 4) | vals[3];
+    const i = this.symIdx * BYTES_PER_SYM;
+    for (let j = 0; j < BYTES_PER_SYM; j++) this.bytes[i + j] = (vals[2 * j] << 4) | vals[2 * j + 1];
     this.symIdx++;
-    const got = this.symIdx * 2;
+    this.confSum = (this.symIdx === 1 ? 0 : this.confSum) + conf;
+    const got = this.symIdx * BYTES_PER_SYM;
 
     if (got === HDR) {
       this.hdr = parseHeader(this.bytes);
-      if (!this.hdr) {
-        this.h.onDrop?.('bad header');
+      if (this.hdr) {
+        this.h.onHeader?.(this.hdr);
+      } else if (this.confSum / this.symIdx < 0.5) {
+        // header garbled and tones unclear: probably a false lock on noise
+        this.h.onDrop?.('no signal');
         this.state = 'search';
         this.searchPos = this.packetStart + (this.chirpLen >> 1);
         return true;
       }
-      this.h.onHeader?.(this.hdr);
+      // otherwise keep going: Reed-Solomon may still repair the header
     } else if (got > HDR && this.hdr) {
-      const from = i - HDR;
-      const to = Math.min(got - HDR, CHUNK);
-      if (from < CHUNK) this.h.onBytes?.(this.hdr, from, this.bytes.subarray(i, HDR + to));
+      const from = Math.max(i, HDR);
+      const to = Math.min(got, HDR + CHUNK);
+      if (from < to) this.h.onBytes?.(this.hdr, from - HDR, this.bytes.subarray(from, to));
     }
 
     if (this.symIdx === PKT_SYMS) {
-      const c = crc16(this.bytes, 0, HDR + CHUNK);
-      const ok = c === ((this.bytes[HDR + CHUNK] << 8) | this.bytes[HDR + CHUNK + 1]);
-      this.h.onPacket?.(this.hdr, this.bytes.slice(HDR, HDR + CHUNK), ok);
       this.state = 'search';
       this.searchPos = this.packetStart + Math.round(symOffset(this.speedId, PKT_SYMS) * this.sr);
+      const fixed = rsDecode(this.bytes, PARITY);
+      const data = fixed || this.bytes;
+      const hdr = (fixed && parseHeader(fixed)) || this.hdr;
+      if (!hdr) {
+        this.h.onDrop?.('bad header');
+        return true;
+      }
+      const c = crc16(data, 0, HDR + CHUNK);
+      const ok = !!fixed && !!parseHeader(fixed) && c === ((data[HDR + CHUNK] << 8) | data[HDR + CHUNK + 1]);
+      if (ok && !this.hdr) this.h.onHeader?.(hdr);
+      let nFixed = 0;
+      if (fixed) for (let j = 0; j < PKT_LEN; j++) nFixed += fixed[j] !== this.bytes[j];
+      this.h.onPacket?.(hdr, data.slice(HDR, HDR + CHUNK), ok, nFixed);
     }
     return true;
   }

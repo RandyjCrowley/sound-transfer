@@ -5,7 +5,7 @@ import {
 } from './modem.js';
 
 const $ = (id) => document.getElementById(id);
-const PACKET_GAP = 0.12; // silence between packets (s)
+const PACKET_GAP = 0.06; // silence between packets (s)
 
 // ---------------- routing ----------------
 function route() {
@@ -83,7 +83,7 @@ function prepareImage() {
   readOpts();
   const n = chunkCount(tx.w, tx.h, tx.mode) * tx.passes;
   const secs = n * (packetDuration(tx.speed) + PACKET_GAP);
-  const bps = Math.round(16 / symDur(tx.speed));
+  const bps = Math.round((CFG.numChannels * 4) / symDur(tx.speed));
   $('estimate').textContent =
     `${imageByteLength(tx.w, tx.h, tx.mode)} bytes · ${n} packets · ~${fmtTime(secs)} at ${bps} bit/s raw`;
   if (!tx.source) return;
@@ -363,17 +363,25 @@ const rxHandlers = {
     $('sspeed').textContent = SPEEDS[speedId].name;
   },
   onHeader(h) {
+    // A header that only passed its 8-bit check may still be garbage, so it never
+    // replaces an existing image; that waits for a fully verified packet.
+    if (!rx.img) newImage(h);
     const img = rx.img;
-    if (!img || img.session !== h.session || img.w !== h.width || img.h !== h.height || img.mode !== h.mode) newImage(h);
-    rx.img.cur = h.chunkIdx;
-    if (rx.img.chunks[h.chunkIdx] !== 3) rx.img.chunks[h.chunkIdx] = 1;
+    if (!sameImage(img, h) || h.chunkIdx >= img.nChunks) {
+      rx.liveHdr = null;
+      $('rxstatus').textContent = 'Receiving a new transmission…';
+      return;
+    }
+    rx.liveHdr = h;
+    img.cur = h.chunkIdx;
+    if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 1;
     rx.dirty = true;
     renderChunkMap();
-    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${rx.img.nChunks}…`;
+    $('rxstatus').textContent = `Receiving packet ${h.chunkIdx + 1}/${img.nChunks}…`;
   },
   onBytes(h, from, bytes) {
     const img = rx.img;
-    if (!img || img.chunks[h.chunkIdx] === 3) return;
+    if (h !== rx.liveHdr || !img || img.chunks[h.chunkIdx] === 3) return;
     for (let j = 0; j < bytes.length; j++) {
       const i = h.chunkIdx * CHUNK + from + j;
       if (i < img.total && img.have[i] !== 2) { img.bytes[i] = bytes[j]; img.have[i] = 1; }
@@ -381,10 +389,16 @@ const rxHandlers = {
     img.head = h.chunkIdx * CHUNK + from + bytes.length;
     rx.dirty = true;
   },
-  onPacket(h, payload, ok) {
+  onPacket(h, payload, ok, nFixed) {
     rx.locked = false;
-    const img = rx.img;
-    if (!img) return;
+    rx.liveHdr = null;
+    let img = rx.img;
+    if (!sameImage(img, h)) {
+      if (!ok) { rx.bad++; updateStats(); log('packet ✗ unreadable', 'bad'); return; }
+      newImage(h);
+      img = rx.img;
+    }
+    if (h.chunkIdx >= img.nChunks) return;
     img.cur = -1;
     img.head = -1;
     if (ok) {
@@ -396,11 +410,11 @@ const rxHandlers = {
         }
         img.chunks[h.chunkIdx] = 3;
       }
-      log(`packet ${h.chunkIdx + 1} ✓`, 'ok');
+      log(`packet ${h.chunkIdx + 1} ✓` + (nFixed ? ` (repaired ${nFixed} bytes)` : ''), 'ok');
     } else {
       rx.bad++;
       if (img.chunks[h.chunkIdx] !== 3) img.chunks[h.chunkIdx] = 2;
-      log(`packet ${h.chunkIdx + 1} ✗ checksum failed`, 'bad');
+      log(`packet ${h.chunkIdx + 1} ✗ too damaged to repair`, 'bad');
     }
     rx.dirty = true;
     renderChunkMap();
@@ -422,6 +436,10 @@ const rxHandlers = {
     rx.conf = rx.conf * 0.8 + conf * 0.2;
   },
 };
+
+function sameImage(img, h) {
+  return !!img && img.session === h.session && img.w === h.width && img.h === h.height && img.mode === h.mode;
+}
 
 function newImage(h) {
   const total = imageByteLength(h.width, h.height, h.mode);
